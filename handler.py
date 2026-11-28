@@ -39,6 +39,12 @@ MODEL = YOLO(os.environ.get("YOLO_MODEL", "yolov8m.pt"))
 # ANNOTATION_MODEL=off le desactive. Le suivi et l'analyse gardent MODEL.
 _ANN_PATH = os.environ.get("ANNOTATION_MODEL", "/app/models/coachsight-detecteur-v2.pt")
 ANNOTATION_MODEL = YOLO(_ANN_PATH) if _ANN_PATH != "off" and os.path.exists(_ANN_PATH) else None
+# Detecteur CoachSight v2 pour SUIVRE les personnes (a la place de yolov8m, moins bon :
+# mAP50 « personne » 0,98 contre 0,83 sur un match jamais vu). Desactive par defaut :
+# TRACK_DETECTOR=/app/models/coachsight-detecteur-v2.pt l'active. Le ballon reste detecte
+# par MODEL (yolov8m, classe 32) ; joueur, gardien et arbitre sont suivis comme personnes.
+_TRK_PATH = os.environ.get("TRACK_DETECTOR", "off")
+PERSON_MODEL = YOLO(_TRK_PATH) if _TRK_PATH != "off" and os.path.exists(_TRK_PATH) else None
 PITCH_L, PITCH_W = 105.0, 68.0
 SAMPLE_FPS = float(os.environ.get("SAMPLE_FPS", "2"))
 READ_NUMBERS = os.environ.get("READ_NUMBERS", "0") != "0"
@@ -668,6 +674,8 @@ def track(source, windows, fps_out, timings):
     n_zoom = 0       # ballons trouves par la deuxieme passe (BALL_ZOOM)
     t_yolo = 0.0     # part du modele (preparation + reseau + tri) dans t_detect ; le reste = suivi
     MODEL.predictor = None   # repart d'un suivi vierge (cas d'une 2e tentative)
+    if PERSON_MODEL is not None:
+        PERSON_MODEL.predictor = None
     crop = None     # zone utile de l'image (sans les bandes noires), fixee a la 1re image
     v2 = TRACKER == "v2"
     # v2 : images lues TRACK_FPS fois par seconde pour le suivi ; seules celles
@@ -680,6 +688,8 @@ def track(source, windows, fps_out, timings):
         clock = time.time()
         if v2:
             MODEL.predictor = None       # suivi vierge a chaque periode (mi-temps)
+            if PERSON_MODEL is not None:
+                PERSON_MODEL.predictor = None
         G = np.eye(3)    # image de reference de la periode -> image courante
         warps.clear()
         k = -1
@@ -697,10 +707,12 @@ def track(source, windows, fps_out, timings):
             if v2:
                 # Suivi BoT-SORT dans l'image : la compensation du mouvement de la
                 # camera et l'apparence gardent l'identite d'un joueur entre images.
-                res = MODEL.track(frame[y0:y1, x0:x1], classes=[0, 32], conf=0.1, persist=True,
-                                  tracker=TRACKER_CFG, imgsz=YOLO_IMGSZ, verbose=False)[0]
+                trk = PERSON_MODEL if PERSON_MODEL is not None else MODEL
+                res = trk.track(frame[y0:y1, x0:x1], classes=[0, 1, 2] if PERSON_MODEL is not None else [0, 32],
+                                conf=0.1, persist=True,
+                                tracker=TRACKER_CFG, imgsz=YOLO_IMGSZ, verbose=False)[0]
                 try:     # compensation du mouvement sur une image reduite (~640 px) : rapide
-                    gmc = MODEL.predictor.trackers[0].gmc
+                    gmc = trk.predictor.trackers[0].gmc
                     gmc.downscale = max(2, (x1 - x0) // GMC_WIDTH)
                     if not getattr(gmc, "_cs_logged", False):
                         # on garde aussi le mouvement de camera calcule par le suivi
@@ -718,8 +730,15 @@ def track(source, windows, fps_out, timings):
                 # sont attribues ensuite, sur le terrain (assign_ids).
                 res = MODEL.predict(frame[y0:y1, x0:x1], classes=[0, 32], conf=0.25,
                                     imgsz=YOLO_IMGSZ, verbose=False)[0]
+            ball_res = None
+            if v2 and PERSON_MODEL is not None and keep_frame:
+                # le detecteur CoachSight n'a pas de classe ballon : on garde celui de MODEL
+                ball_res = MODEL.predict(frame[y0:y1, x0:x1], classes=[32], conf=0.1,
+                                         imgsz=YOLO_IMGSZ, verbose=False)[0]
             t_detect += time.time() - c
             t_yolo += sum((getattr(res, "speed", None) or {}).values()) / 1000.0
+            if ball_res is not None:
+                t_yolo += sum((getattr(ball_res, "speed", None) or {}).values()) / 1000.0
             if not keep_frame:
                 clock = time.time()
                 continue
@@ -739,9 +758,19 @@ def track(source, windows, fps_out, timings):
                     Ginv = np.linalg.inv(G)
                 except np.linalg.LinAlgError:
                     G, Ginv = np.eye(3), np.eye(3)
+            dets = []
             if res.boxes is not None:
                 ids = res.boxes.id.tolist() if res.boxes.id is not None else [None] * len(res.boxes)
                 for box, cls, tid in zip(res.boxes.xyxy.tolist(), res.boxes.cls.tolist(), ids):
+                    # joueur / gardien / arbitre (detecteur CoachSight) = personne (classe 0)
+                    dets.append((box, 0 if PERSON_MODEL is not None else cls, tid))
+            if ball_res is not None and ball_res.boxes is not None and len(ball_res.boxes) > 0:
+                # un seul ballon par image : le plus sur (la detection seule en renvoie
+                # plusieurs candidats, le suivi integre de MODEL n'en gardait presque aucun)
+                bi = int(np.argmax(ball_res.boxes.conf.tolist()))
+                dets.append((ball_res.boxes.xyxy.tolist()[bi], 32, None))
+            if dets:
+                for box, cls, tid in dets:
                     box = [box[0] + x0, box[1] + y0, box[2] + x0, box[3] + y0]
                     ball = int(cls) == 32
                     cx, cy = (box[0] + box[2]) / 2, box[3] if not ball else (box[1] + box[3]) / 2
