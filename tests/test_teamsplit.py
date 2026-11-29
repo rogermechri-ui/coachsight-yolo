@@ -8,12 +8,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import teamsplit  # noqa: E402
 
 
-def _player(color, size=(120, 50)):
+def _player(color, size=(120, 50), shorts=None):
     """Joueur uni sur pelouse verte : image BGR et cadre."""
     img = np.zeros((200, 200, 3), np.uint8)
     img[:] = (40, 150, 40)                     # pelouse
     x1, y1 = 70, 40
     img[y1:y1 + size[0], x1:x1 + size[1]] = color
+    if shorts is not None:                     # short : moitie basse du joueur
+        img[y1 + size[0] // 2:y1 + size[0], x1:x1 + size[1]] = shorts
     return img, [x1, y1, x1 + size[1], y1 + size[0]]
 
 
@@ -51,14 +53,16 @@ def test_split_points_needs_two_stable_periods():
 
 
 def _obs(seq, fps=6, h=100):
-    feats = {"W": teamsplit.shirt_hist(*_player(WHITE)), "N": teamsplit.shirt_hist(*_player(NAVY)),
-             "O": teamsplit.shirt_hist(*_player(ORANGE))}
+    black = (25, 25, 25)                       # les deux equipes ont le meme short
+    feats = {"W": teamsplit.shirt_hist(*_player(WHITE, shorts=black)),
+             "N": teamsplit.shirt_hist(*_player(NAVY, shorts=black)),
+             "O": teamsplit.shirt_hist(*_player(ORANGE, shorts=(0, 200, 255)))}
     return [(i / fps, feats[c], h) for i, c in enumerate(seq)]
 
 
 def test_find_cuts_on_swapped_track_only():
     obs = {1: _obs("W" * 120), 2: _obs("N" * 120), 3: _obs("W" * 60 + "N" * 60),
-           4: _obs("O" * 120)}                 # 4 = arbitre : couleur loin des deux equipes
+           4: _obs("O" * 20)}                  # 4 = arbitre : couleur loin des deux equipes
     cuts = teamsplit.find_cuts(obs, 1080)
     assert set(cuts) == {3}
     assert len(cuts[3]) == 1 and abs(cuts[3][0] - 10.0) < 0.2
@@ -83,3 +87,24 @@ def test_apply_cuts_renumbers_later_segments():
     # un instant arrondi au centieme reste du bon cote de la coupure
     out2, _ = teamsplit.apply_cuts([(1320.08, [(3, "a")])], {3: [1320.0833]}, 1000)
     assert out2[0][1][0][0] == 1000
+
+
+def test_vote_team():
+    assert teamsplit.vote_team([20, 1, 0, 22]) == 0
+    assert teamsplit.vote_team([1, 20, 0, 22]) == 1
+    assert teamsplit.vote_team([2, 0, 18, 20]) == teamsplit.OTHER      # arbitre, gardien
+    assert teamsplit.vote_team([10, 9, 0, 20]) is None                 # pas de majorite nette
+    assert teamsplit.vote_team([3, 0, 0, 20]) is None                  # trop peu de vues nettes
+    assert teamsplit.vote_team([2, 0, 0, 3]) is None                   # trop peu de vues
+    assert teamsplit.vote_team(None) is None
+
+
+def test_analyse_votes_per_segment():
+    obs = {1: _obs("W" * 120), 2: _obs("N" * 120), 3: _obs("W" * 60 + "N" * 60), 4: _obs("O" * 20)}
+    cuts, votes = teamsplit.analyse(obs, 1080, 1000)
+    assert set(cuts) == {3} and teamsplit.segment_ids(cuts, 1000) == {(3, 1): 1000}
+    t1, t2 = teamsplit.vote_team(votes[1]), teamsplit.vote_team(votes[2])
+    assert {t1, t2} == {0, 1}
+    assert teamsplit.vote_team(votes[3]) == t1 and teamsplit.vote_team(votes[1000]) == t2
+    assert teamsplit.vote_team(votes[4]) == teamsplit.OTHER
+    assert teamsplit.analyse(obs, 1080)[1] == {}

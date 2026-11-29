@@ -153,6 +153,9 @@ GRASS_FILTER = os.environ.get("GRASS_FILTER", "1") != "0"
 TEAM_SPLIT = os.environ.get("TEAM_SPLIT", "1") != "0"
 TEAM_SPLIT_FPS = float(os.environ.get("TEAM_SPLIT_FPS", "6"))
 TEAM_SPLIT_ID_BASE = 500000000     # identifiants des morceaux crees par la coupure
+# La meme mesure de couleur sert au recollage (pas de recollage entre deux
+# equipes) et a l'equipe de chaque piste (elle prime sur l'ancienne mesure).
+TEAM_FROM_SPLIT = os.environ.get("TEAM_FROM_SPLIT", "1") != "0"
 # Equipes a partir des couleurs de maillot saisies par le coach. 0 = desactive.
 COACH_COLOR_TEAMS = os.environ.get("COACH_COLOR_TEAMS", "1") != "0"
 # Calage qui saute d'une image a l'autre (camera qui suit le jeu) : image declaree
@@ -869,10 +872,11 @@ def track(source, windows, fps_out, timings):
     off_grass = pitchmask.off_pitch_tracks(on_grass) if GRASS_FILTER else set()
     static |= off_grass
     n_cut_tracks = n_cuts = 0
+    split_votes = {}
     if v2 and TEAM_SPLIT and split_obs:
         c = time.time()
         try:
-            cuts = teamsplit.find_cuts(split_obs, frame_h)
+            cuts, split_votes = teamsplit.analyse(split_obs, frame_h, TEAM_SPLIT_ID_BASE)
             raw, children = teamsplit.apply_cuts(raw, cuts, TEAM_SPLIT_ID_BASE)
             n_cut_tracks, n_cuts = len(cuts), sum(len(v) for v in cuts.values())
             for tid, kids in children.items():
@@ -888,7 +892,7 @@ def track(source, windows, fps_out, timings):
                    gmc_failed_frames=gmc_failed[0],
                    color_s=round(t_color, 1), ocr_s=round(t_ocr, 1),
                    numbers_read=sum(sum(c.values()) for c in votes.values()))
-    return raw, votes, static
+    return raw, votes, static, split_votes
 
 
 def play_windows(inp, start, end):
@@ -919,6 +923,33 @@ def build_homography(calib):
         return None, None
     proj = cv2.perspectiveTransform(img.reshape(-1, 1, 2), H).reshape(-1, 2)
     return H, float(np.mean(np.linalg.norm(proj - pit, axis=1)))
+
+
+def apply_split_teams(track_team, votes, min_common=6):
+    """Equipe de chaque piste d'apres la repartition des couleurs du maillot
+    (teamsplit), qui prime sur l'ancienne mesure. Les deux groupes de teamsplit
+    n'ont pas d'ordre : on les relie aux equipes 0 / 1 deja trouvees par accord
+    majoritaire sur les pistes communes. Trop peu de pistes communes : rien ne
+    change. Renvoie (track_team, compteurs pour timings)."""
+    split = {tid: teamsplit.vote_team(v) for tid, v in votes.items()}
+    same = sum(1 for tid, tm in split.items() if tm in (0, 1) and track_team.get(tid) == tm)
+    diff = sum(1 for tid, tm in split.items() if tm in (0, 1) and track_team.get(tid) == 1 - tm)
+    info = {"teams_split_common": same + diff, "teams_split_changed": 0, "teams_split_other": 0}
+    if same + diff < min_common or same == diff:
+        return track_team, info
+    flip = diff > same
+    out = dict(track_team)
+    for tid, tm in split.items():
+        if tm in (0, 1):
+            new = 1 - tm if flip else tm
+            if out.get(tid) != new:
+                info["teams_split_changed"] += 1
+            out[tid] = new
+        elif tm == teamsplit.OTHER:
+            if out.get(tid) is not None:
+                info["teams_split_other"] += 1
+            out[tid] = None
+    return out, info
 
 
 def set_gmc_downscale(gmc, want):
@@ -1076,7 +1107,7 @@ def _team_feat(col):
 
 
 def stitch_tracks(placed, cal_flags, max_gap_s=TRACK_STITCH_S, speed=8.0, slack=3.0,
-                  col_max=TRACK_STITCH_COLOR):
+                  col_max=TRACK_STITCH_COLOR, team_of=None):
     """Recolle les morceaux de piste d'un meme joueur (perdu derriere un autre,
     sorti puis revenu dans l'image) : un morceau qui se termine et un autre qui
     commence peu apres, a une distance atteignable en courant, avec un maillot de
@@ -1108,6 +1139,10 @@ def stitch_tracks(placed, cal_flags, max_gap_s=TRACK_STITCH_S, speed=8.0, slack=
             db = info[b]
             if da["c1"] != db["c0"]:
                 continue
+            if team_of:      # equipes connues et differentes : jamais le meme joueur
+                ta, tb = team_of.get(a), team_of.get(b)
+                if ta is not None and tb is not None and ta != tb:
+                    continue
             gap = db["t0"] - da["t1"]
             reach = slack + speed * gap
             dist = float(np.hypot(da["p1"][0] - db["p0"][0], da["p1"][1] - db["p0"][1]))
@@ -1518,7 +1553,7 @@ def process(inp):
         timings["camera_s"] = round(time.time() - clock, 1)
     clock = time.time()
     worker = PitchWorker(camera, L, W, windows, tmp or url, fps_out, markings) if camera is not None else None
-    raw, votes, static = track(tmp or url, windows, fps_out, timings)
+    raw, votes, static, split_votes = track(tmp or url, windows, fps_out, timings)
     expected = int(sum(we - ws for ws, we in windows) * fps_out) + len(windows)
     # Lecture directe interrompue (coupure reseau) : on recommence a partir
     # d'une copie complete de la video pour ne rien perdre.
@@ -1531,7 +1566,7 @@ def process(inp):
         if worker:
             worker.finish()
             worker = PitchWorker(camera, L, W, windows, tmp, fps_out, markings)
-        raw, votes, static = track(tmp or url, windows, fps_out, timings)
+        raw, votes, static, split_votes = track(tmp or url, windows, fps_out, timings)
     timings["tracking_s"] = round(time.time() - clock, 1)
     timings["video_decoder"] = _DECODER_OK.get("used", "cv2")
     per_frame_H, pitch_info = {}, None
@@ -1599,7 +1634,11 @@ def process(inp):
     if TRACKER == "v2":
         # personnes immobiles (bancs, public) retirees avant le recollage
         placed = [(t, [p for p in pts if p[0] not in static]) for t, pts in placed]
-        placed, stitch = stitch_tracks(placed, cal_flags)
+        split_team = {}
+        if TEAM_FROM_SPLIT and split_votes:
+            split_team = {tid: tm for tid, tm in ((tid, teamsplit.vote_team(v)) for tid, v in split_votes.items())
+                          if tm is not None}
+        placed, stitch = stitch_tracks(placed, cal_flags, team_of=split_team or None)
         timings["tracks_before_stitch"] = stitch["before"]
         timings["tracks_after_stitch"] = stitch["after"]
         merged = {}
@@ -1614,6 +1653,17 @@ def process(inp):
                 coach = None
         timings["teams_from"] = "coach_colors" if coach else "auto"
         track_team, color_team, team_rgb = coach or teams_by_window(placed)
+        if TEAM_FROM_SPLIT and split_votes:
+            try:
+                merged_votes = {}
+                for tid, v in split_votes.items():
+                    w = merged_votes.setdefault(stitch["map"].get(tid, tid), [0, 0, 0, 0])
+                    for j in range(4):
+                        w[j] += v[j]
+                track_team, info = apply_split_teams(track_team, merged_votes)
+                timings.update(info)
+            except Exception as e:     # jamais bloquant
+                timings["teams_split_error"] = scrub(e, 200)
     else:
         placed = assign_ids(placed)
         track_team, color_team, team_rgb = teams_whole_match(placed)

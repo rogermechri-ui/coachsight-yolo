@@ -39,7 +39,9 @@ def shirt_hist(frame, box, grass_hue_min=34):
     keep = lab[~grass]
     if len(keep) < max(8, 0.3 * len(lab)):
         return None
-    hist, _ = np.histogramdd(keep.astype(np.float32), bins=(5, 3, 4), range=((0, 256), (96, 160), (80, 160)))
+    # couleurs vives hors de la plage (orange, rouge, jaune fluo) : rangees dans la case du bord
+    keep = np.clip(keep.astype(np.float32), (0, 96, 80), (255, 159.9, 159.9))
+    hist, _ = np.histogramdd(keep, bins=(5, 3, 4), range=((0, 256), (96, 160), (80, 160)))
     hist = hist.ravel()
     total = hist.sum()
     if total <= 0:
@@ -60,9 +62,9 @@ def team_centres(feats):
     return cen
 
 
-def labels(feats, cen, margin=MARGIN):
-    """0 / 1 = equipe la plus proche ; -1 = pas de mesure, mesure ambigue ou
-    couleur loin des deux equipes (arbitre, gardien)."""
+def label_codes(feats, cen, margin=MARGIN):
+    """0 / 1 = equipe la plus proche ; -1 = pas de mesure ou mesure ambigue ;
+    -2 = couleur loin des deux equipes (arbitre, gardien)."""
     sep = float(np.linalg.norm(cen[0] - cen[1]))
     out = []
     for f in feats:
@@ -70,8 +72,16 @@ def labels(feats, cen, margin=MARGIN):
             out.append(-1)
             continue
         d0, d1 = float(np.linalg.norm(f - cen[0])), float(np.linalg.norm(f - cen[1]))
-        out.append(-1 if abs(d0 - d1) < margin * sep or min(d0, d1) > sep else int(d1 < d0))
+        if min(d0, d1) > sep:
+            out.append(-2)
+        else:
+            out.append(-1 if abs(d0 - d1) < margin * sep else int(d1 < d0))
     return out
+
+
+def labels(feats, cen, margin=MARGIN):
+    """0 / 1 = equipe la plus proche ; -1 = observation a ignorer."""
+    return [c if c >= 0 else -1 for c in label_codes(feats, cen, margin)]
 
 
 def split_points(times, labs, window_s=WINDOW_S, purity=PURITY, min_fill=MIN_FILL):
@@ -106,24 +116,77 @@ def split_points(times, labs, window_s=WINDOW_S, purity=PURITY, min_fill=MIN_FIL
     return cuts
 
 
-def find_cuts(obs, frame_h):
+def segment_ids(cuts, first_new_id):
+    """Identifiant de chaque morceau : {(piste, rang du morceau >= 1): identifiant}."""
+    ids, nxt = {}, int(first_new_id)
+    for tid in sorted(cuts):
+        for seg in range(1, len(cuts[tid]) + 1):
+            ids[(tid, seg)] = nxt
+            nxt += 1
+    return ids
+
+
+def _segment(cut_times, t):
+    return sum(1 for x in cut_times if t >= x - 0.02)       # t peut etre arrondi au centieme
+
+
+def analyse(obs, frame_h, first_new_id=None):
     """obs : {piste: [(t, description ou None, hauteur du cadre en pixels), ...]}.
-    Renvoie {piste: [instants de coupure]} (seulement les pistes a couper)."""
+    Renvoie (coupures, votes) :
+    - coupures : {piste: [instants de coupure]} (seulement les pistes a couper) ;
+    - votes : {identifiant du morceau: [vues equipe 0, vues equipe 1, vues d'une
+      autre couleur, vues exploitables]} (vide si first_new_id est None)."""
     hmin = MIN_HEIGHT * float(frame_h)
     feats = [f for v in obs.values() for _, f, h in v if f is not None and h >= hmin]
     cen = team_centres(feats)
     if cen is None:
-        return {}
-    out = {}
+        return {}, {}
+    cuts, coded = {}, {}
     for tid, v in obs.items():
+        v = sorted(v, key=lambda x: x[0])
+        codes = [c if h >= hmin else -1 for c, (_, f, h) in zip(label_codes([f for _, f, _ in v], cen), v)]
+        coded[tid] = (v, codes)
         if len(v) < 4:
             continue
-        v = sorted(v, key=lambda x: x[0])
-        labs = [lb if h >= hmin else -1 for lb, (_, f, h) in zip(labels([f for _, f, _ in v], cen), v)]
-        cuts = split_points([x[0] for x in v], labs)
-        if cuts:
-            out[tid] = cuts
-    return out
+        c = split_points([x[0] for x in v], [x if x >= 0 else -1 for x in codes])
+        if c:
+            cuts[tid] = c
+    votes = {}
+    if first_new_id is not None:
+        ids = segment_ids(cuts, first_new_id)
+        for tid, (v, codes) in coded.items():
+            ct = cuts.get(tid, [])
+            for (t, f, h), c in zip(v, codes):
+                seg = _segment(ct, t) if ct else 0
+                w = votes.setdefault(tid if seg == 0 else ids[(tid, seg)], [0, 0, 0, 0])
+                if f is not None and h >= hmin:
+                    w[3] += 1
+                    if c >= 0:
+                        w[c] += 1
+                    elif c == -2:
+                        w[2] += 1
+    return cuts, votes
+
+
+def find_cuts(obs, frame_h):
+    """{piste: [instants de coupure]} (seulement les pistes a couper)."""
+    return analyse(obs, frame_h)[0]
+
+
+OTHER = "other"          # couleur loin des deux equipes : arbitre, gardien
+
+
+def vote_team(v, min_obs=4, far_share=0.6, fill=0.5, majority=0.7):
+    """Equipe d'une piste d'apres ses votes [n0, n1, autre, exploitables] :
+    0 ou 1, OTHER (arbitre, gardien), ou None (pas d'avis)."""
+    if not v or v[3] < min_obs:
+        return None
+    if v[2] >= far_share * v[3]:
+        return OTHER
+    n = v[0] + v[1]
+    if n >= max(min_obs, fill * v[3]) and max(v[0], v[1]) >= majority * n:
+        return int(v[1] > v[0])
+    return None
 
 
 def apply_cuts(raw, cuts, first_new_id):
@@ -132,7 +195,7 @@ def apply_cuts(raw, cuts, first_new_id):
     Renvoie (raw renumerote, {piste d'origine: [nouveaux identifiants]})."""
     if not cuts:
         return raw, {}
-    ids, nxt = {}, int(first_new_id)
+    ids = segment_ids(cuts, first_new_id)
     children = {}
     out = []
     for t, pts in raw:
@@ -141,14 +204,12 @@ def apply_cuts(raw, cuts, first_new_id):
             tid = p[0]
             c = cuts.get(tid)
             if c:
-                seg = sum(1 for x in c if t >= x - 0.02)    # t est arrondi au centieme
+                seg = _segment(c, t)
                 if seg > 0:
-                    key = (tid, seg)
-                    if key not in ids:
-                        ids[key] = nxt
-                        children.setdefault(tid, []).append(nxt)
-                        nxt += 1
-                    p = (ids[key],) + tuple(p[1:])
+                    new = ids[(tid, seg)]
+                    if new not in children.setdefault(tid, []):
+                        children[tid].append(new)
+                    p = (new,) + tuple(p[1:])
             new_pts.append(p)
         out.append((t, new_pts))
     return out, children
