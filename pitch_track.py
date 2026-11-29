@@ -533,6 +533,18 @@ CAMERA_MAX_VIEWS = 60
 CAMERA_MAX_SCORE = 1.1            # au-dela, la position trouvee n'est pas retenue
 CAMERA_HEIGHTS = (2.5, 4.5, 7.0)  # departs en hauteur (m)
 CAMERA_BOUNDS = ((0.3, 0.7), (1.0, 12.0), (2.0, 9.0))  # x (part de L), recul derriere la touche, hauteur
+# Terrain partage avec le football americain : stade avec tribune, camera plus
+# loin et plus haut qu'une Veo posee au bord du terrain.
+STAND_PRIOR = (0.5, 22.0, 8.0)
+STAND_HEIGHTS = (5.0, 8.0, 12.0)
+STAND_BOUNDS = ((0.3, 0.7), (2.0, 45.0), (3.0, 18.0))
+
+
+def camera_setup(markings=None):
+    """(pose a priori, departs en hauteur, bornes) selon le type de terrain."""
+    if markings == "american_football":
+        return STAND_PRIOR, STAND_HEIGHTS, STAND_BOUNDS
+    return CAMERA_PRIOR, CAMERA_HEIGHTS, CAMERA_BOUNDS
 
 
 def _bilinear(img, x, y):
@@ -581,7 +593,7 @@ def mean_score(views, model, C, P, cx, cy):
                           for k, v in enumerate(views)]))
 
 
-def estimate_camera(frames, L, W, prior=None, max_views=CAMERA_MAX_VIEWS, log=print):
+def estimate_camera(frames, L, W, prior=None, max_views=CAMERA_MAX_VIEWS, log=print, markings=None):
     """Position de la camera a partir d'images d'un match (camera fixe type Veo).
 
     frames : iterateur d'images BGR (pleine taille ou de travail), dans l'ordre,
@@ -591,10 +603,11 @@ def estimate_camera(frames, L, W, prior=None, max_views=CAMERA_MAX_VIEWS, log=pr
     2. Les images bien calees (jusqu'a max_views, reparties) servent a ajuster
        ensemble la position de la camera et les reglages de chaque vue.
     Renvoie (C, infos) ; C = None si le terrain n'a pas pu etre suivi."""
-    pr = prior or CAMERA_PRIOR
+    pr0, heights, bounds = camera_setup(markings)
+    pr = prior or pr0
     C0 = np.array([L * pr[0], W + pr[1], pr[2]])
-    model = PitchModel(L, W)
-    tr = PitchTracker(C0, L, W)
+    model = PitchModel(L, W, markings)
+    tr = PitchTracker(C0, L, W, markings=markings)
     sel = []
     t0 = time.time()
     for i, fr in enumerate(frames):
@@ -615,22 +628,30 @@ def estimate_camera(frames, L, W, prior=None, max_views=CAMERA_MAX_VIEWS, log=pr
     views = [View(im, tr.box) for im, _, _ in sel]
     P0 = np.array([p for _, p, _ in sel])
     cx, cy = tr._center()
+    return fit_camera(views, P0, C0, model, cx, cy, L, W, heights, bounds, info, log)
+
+
+def fit_camera(views, P0, C0, model, cx, cy, L, W, heights=CAMERA_HEIGHTS, bounds=CAMERA_BOUNDS,
+               info=None, log=print):
+    """Ajuste ensemble la position de la camera et les reglages de chaque vue
+    (vues deja calees avec la pose a priori C0). Renvoie (C, infos)."""
+    info = {} if info is None else info
     s0 = mean_score(views, model, C0, P0, cx, cy)
     t1 = time.time()
     # La hauteur est mal contrainte par les lignes seules (une camera plus haute et
     # plus loin, moins inclinee, dessine presque le meme terrain) : plusieurs
     # departs en hauteur, on garde l'ajustement qui colle le mieux.
     best = None
-    for z0 in CAMERA_HEIGHTS:
+    for z0 in heights:
         Cz = np.array([C0[0], C0[1], z0])
         Pz = np.array([local_search(v, model, Cz, P0[k], dp=(2.0, 1.0, 0.08), cx=cx, cy=cy)[0]
                        for k, v in enumerate(views)])
         x0 = np.concatenate([Cz, (Pz / np.array([1.0, 1.0, 1000.0])).ravel()])
         # Bornes : poses realistes d'une camera de bord de terrain (la vallee plate
         # "plus haut et plus loin" ne doit pas emmener la solution n'importe ou).
-        lo = np.concatenate([[CAMERA_BOUNDS[0][0] * L, W + CAMERA_BOUNDS[1][0], CAMERA_BOUNDS[2][0]],
+        lo = np.concatenate([[bounds[0][0] * L, W + bounds[1][0], bounds[2][0]],
                              np.full(len(x0) - 3, -np.inf)])
-        hi = np.concatenate([[CAMERA_BOUNDS[0][1] * L, W + CAMERA_BOUNDS[1][1], CAMERA_BOUNDS[2][1]],
+        hi = np.concatenate([[bounds[0][1] * L, W + bounds[1][1], bounds[2][1]],
                              np.full(len(x0) - 3, np.inf)])
         r = least_squares(_joint_residuals, np.clip(x0, lo + 1e-6, hi - 1e-6), bounds=(lo, hi),
                           args=(views, model, cx, cy), method='trf',
@@ -650,6 +671,6 @@ def estimate_camera(frames, L, W, prior=None, max_views=CAMERA_MAX_VIEWS, log=pr
     if s1 > s0 - 0.005:
         # L'ajustement n'a pas fait mieux que la pose a priori : on la garde.
         info["note"] = "prior kept (fit not better)"
-        info["camera"] = info["prior"]
+        info["camera"] = info.get("prior", [round(float(c), 2) for c in C0])
         return C0, info
     return C, info

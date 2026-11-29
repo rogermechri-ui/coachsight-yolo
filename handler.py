@@ -924,10 +924,11 @@ def camera_frames(source, windows, n=CAMERA_SEGMENTS, dur=CAMERA_SEGMENT_S, fps=
             acc += we - ws
 
 
-def estimate_camera(source, windows, L, W):
-    """Position de la camera estimee sur la video elle-meme (camera fixe type Veo)."""
+def estimate_camera(source, windows, L, W, markings=None):
+    """Position de la camera estimee sur la video elle-meme (camera fixe type Veo,
+    ou camera de tribune sur un terrain a traces de football americain)."""
     return pitch_track.estimate_camera(camera_frames(source, windows), L, W,
-                                       log=lambda s: print(s, flush=True))
+                                       log=lambda s: print(s, flush=True), markings=markings)
 
 
 # Essai (moteur de test) : reglages du terrain forces pour une video donnee, sans
@@ -1459,7 +1460,7 @@ def process(inp):
     camera_info = {"source": "given"} if camera is not None else {"source": "none"}
     if isinstance(camera, str):          # "auto" : position estimee sur la video
         clock = time.time()
-        camera, cinfo = estimate_camera(tmp or url, windows, L, W)
+        camera, cinfo = estimate_camera(tmp or url, windows, L, W, markings)
         camera_info = {"source": "auto", **cinfo}
         timings["camera_s"] = round(time.time() - clock, 1)
     clock = time.time()
