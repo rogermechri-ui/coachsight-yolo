@@ -95,6 +95,7 @@ def test_vote_team():
     assert teamsplit.vote_team([2, 0, 18, 20]) == teamsplit.OTHER      # arbitre, gardien
     assert teamsplit.vote_team([10, 9, 0, 20]) is None                 # pas de majorite nette
     assert teamsplit.vote_team([3, 0, 0, 20]) is None                  # trop peu de vues nettes
+    assert teamsplit.vote_team([8, 1, 0, 20]) == 0                     # peu de vues nettes mais d'accord
     assert teamsplit.vote_team([2, 0, 0, 3]) is None                   # trop peu de vues
     assert teamsplit.vote_team(None) is None
 
@@ -108,3 +109,15 @@ def test_analyse_votes_per_segment():
     assert teamsplit.vote_team(votes[3]) == t1 and teamsplit.vote_team(votes[1000]) == t2
     assert teamsplit.vote_team(votes[4]) == teamsplit.OTHER
     assert teamsplit.analyse(obs, 1080)[1] == {}
+
+
+def test_split_between_referee_and_player():
+    t = [i / 6 for i in range(60)]
+    cuts = teamsplit.split_points(t, [2] * 30 + [1] * 30)
+    assert len(cuts) == 1 and abs(cuts[0] - 5.0) < 0.01
+    assert teamsplit.split_points(t, [2] * 60) == []
+    obs = {1: _obs("W" * 120), 2: _obs("N" * 120), 3: _obs("O" * 30 + "N" * 60), 4: _obs("W" * 120), 5: _obs("N" * 120)}
+    cuts, votes = teamsplit.analyse(obs, 1080, 1000)
+    assert set(cuts) == {3} and abs(cuts[3][0] - 5.0) < 0.2
+    assert teamsplit.vote_team(votes[3]) == teamsplit.OTHER
+    assert teamsplit.vote_team(votes[1000]) == teamsplit.vote_team(votes[2])
