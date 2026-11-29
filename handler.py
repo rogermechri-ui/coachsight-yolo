@@ -709,6 +709,7 @@ def track(source, windows, fps_out, timings):
     # de la grille a fps_out (2/s) sont gardees dans les resultats.
     ratio = max(1, int(round(TRACK_FPS / fps_out))) if v2 else 1
     warps = []        # mouvements de camera (2x3) depuis la derniere image gardee
+    gmc_failed = [0]  # images ou la compensation du mouvement de camera a echoue
     motion = {}       # piste -> [(t, x, y stabilises, hauteur)] pour reperer les immobiles
     on_grass = {}     # piste -> [pieds sur la pelouse ? par image] (filtre pelouse)
     for wi, (ws, we) in enumerate(windows):
@@ -740,11 +741,15 @@ def track(source, windows, fps_out, timings):
                                 tracker=TRACKER_CFG, imgsz=YOLO_IMGSZ, verbose=False)[0]
                 try:     # compensation du mouvement sur une image reduite (~640 px) : rapide
                     gmc = trk.predictor.trackers[0].gmc
-                    gmc.downscale = max(2, (x1 - x0) // GMC_WIDTH)
+                    set_gmc_downscale(gmc, max(2, (x1 - x0) // GMC_WIDTH))
                     if not getattr(gmc, "_cs_logged", False):
                         # on garde aussi le mouvement de camera calcule par le suivi
                         def _apply(img, dets=None, _orig=gmc.apply):
-                            W_ = _orig(img, dets)
+                            try:
+                                W_ = _orig(img, dets)
+                            except Exception:
+                                gmc_failed[0] += 1    # le suiveur retombe sur « camera fixe »
+                                raise
                             warps.append(np.asarray(W_, dtype=float))
                             return W_
                         gmc.apply = _apply
@@ -848,6 +853,7 @@ def track(source, windows, fps_out, timings):
     timings.update(static_tracks=len(static), static_sample=sample, off_grass_tracks=len(off_grass))
     timings.update(read_s=round(t_read, 1), detect_s=round(t_detect, 1), ball_zoom_hits=n_zoom,
                    yolo_s=round(t_yolo, 1), tracker_s=round(t_detect - t_yolo, 1), track_fps=fps_out * ratio, track_buffer_s=TRACK_BUFFER_S,
+                   gmc_failed_frames=gmc_failed[0],
                    color_s=round(t_color, 1), ocr_s=round(t_ocr, 1),
                    numbers_read=sum(sum(c.values()) for c in votes.values()))
     return raw, votes, static
@@ -881,6 +887,22 @@ def build_homography(calib):
         return None, None
     proj = cv2.perspectiveTransform(img.reshape(-1, 1, 2), H).reshape(-1, 2)
     return H, float(np.mean(np.linalg.norm(proj - pit, axis=1)))
+
+
+def set_gmc_downscale(gmc, want):
+    """Regle la reduction d'image de la compensation du mouvement de camera.
+    Le suiveur garde l'image precedente a l'ancienne taille : si on change la
+    reduction sans l'oublier, la comparaison des deux images echoue a chaque
+    image (tailles differentes), le suiveur retombe en silence sur « camera
+    fixe » et perd les joueurs pendant les panoramiques. On repart donc de zero
+    quand la valeur change. Renvoie True si elle a change."""
+    if getattr(gmc, "downscale", None) == want:
+        return False
+    gmc.downscale = want
+    reset = getattr(gmc, "reset_params", None)
+    if callable(reset):
+        reset()
+    return True
 
 
 def _to_pitch_or_none(Hf, u, v, size):
