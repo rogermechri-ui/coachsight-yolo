@@ -24,6 +24,7 @@ import annotation
 import calibcheck
 import coachteams
 import pitchmask
+import teamsplit
 import ball as ballmod   # 'ball' est deja une variable locale du suivi
 import hot
 from safe import scrub, check_inputs, check_url, ffmpeg_protocols, max_video_bytes, check_size
@@ -147,6 +148,11 @@ STATIC_SPEED = float(os.environ.get("STATIC_SPEED", "0.25"))
 # Pelouse visible : une piste dont les pieds sont rarement sur la pelouse (public,
 # banc, staff) est retiree. 0 = desactive.
 GRASS_FILTER = os.environ.get("GRASS_FILTER", "1") != "0"
+# Coupure des pistes quand le maillot change durablement (echange de deux
+# joueurs d'equipes opposees a un croisement) ; couleur mesuree TEAM_SPLIT_FPS fois par seconde.
+TEAM_SPLIT = os.environ.get("TEAM_SPLIT", "1") != "0"
+TEAM_SPLIT_FPS = float(os.environ.get("TEAM_SPLIT_FPS", "6"))
+TEAM_SPLIT_ID_BASE = 500000000     # identifiants des morceaux crees par la coupure
 # Equipes a partir des couleurs de maillot saisies par le coach. 0 = desactive.
 COACH_COLOR_TEAMS = os.environ.get("COACH_COLOR_TEAMS", "1") != "0"
 # Calage qui saute d'une image a l'autre (camera qui suit le jeu) : image declaree
@@ -712,6 +718,10 @@ def track(source, windows, fps_out, timings):
     gmc_failed = [0]  # images ou la compensation du mouvement de camera a echoue
     motion = {}       # piste -> [(t, x, y stabilises, hauteur)] pour reperer les immobiles
     on_grass = {}     # piste -> [pieds sur la pelouse ? par image] (filtre pelouse)
+    split_obs = {}    # piste -> [(t, repartition des couleurs du maillot, hauteur du cadre)]
+    split_step = max(1, int(round(TRACK_FPS / max(TEAM_SPLIT_FPS, 0.1)))) if v2 else 1
+    t_split = 0.0
+    frame_h = 0
     for wi, (ws, we) in enumerate(windows):
         clock = time.time()
         if v2:
@@ -771,6 +781,14 @@ def track(source, windows, fps_out, timings):
             t_yolo += sum((getattr(res, "speed", None) or {}).values()) / 1000.0
             if ball_res is not None:
                 t_yolo += sum((getattr(ball_res, "speed", None) or {}).values()) / 1000.0
+            if v2 and TEAM_SPLIT and k % split_step == 0 and res.boxes is not None and res.boxes.id is not None:
+                c = time.time()
+                frame_h = h
+                for box, tid in zip(res.boxes.xyxy.tolist(), res.boxes.id.tolist()):
+                    box = [box[0] + x0, box[1] + y0, box[2] + x0, box[3] + y0]
+                    split_obs.setdefault(int(tid) + wi * 1000000, []).append(
+                        (t, teamsplit.shirt_hist(frame, box, GRASS_HUE_MIN), box[3] - box[1]))
+                t_split += time.time() - c
             if not keep_frame:
                 clock = time.time()
                 continue
@@ -850,6 +868,20 @@ def track(source, windows, fps_out, timings):
                 sample.append([round(ms[0][0], 1), round(ms[-1][0], 1), round(ms[0][4], 3), round(ms[0][5], 3)])
     off_grass = pitchmask.off_pitch_tracks(on_grass) if GRASS_FILTER else set()
     static |= off_grass
+    n_cut_tracks = n_cuts = 0
+    if v2 and TEAM_SPLIT and split_obs:
+        c = time.time()
+        try:
+            cuts = teamsplit.find_cuts(split_obs, frame_h)
+            raw, children = teamsplit.apply_cuts(raw, cuts, TEAM_SPLIT_ID_BASE)
+            n_cut_tracks, n_cuts = len(cuts), sum(len(v) for v in cuts.values())
+            for tid, kids in children.items():
+                if tid in static:          # banc, public : les morceaux le restent
+                    static.update(kids)
+        except Exception as e:             # jamais bloquant
+            timings["team_split_error"] = scrub(e, 200)
+        t_split += time.time() - c
+    timings.update(team_split_tracks=n_cut_tracks, team_split_cuts=n_cuts, team_split_s=round(t_split, 1))
     timings.update(static_tracks=len(static), static_sample=sample, off_grass_tracks=len(off_grass))
     timings.update(read_s=round(t_read, 1), detect_s=round(t_detect, 1), ball_zoom_hits=n_zoom,
                    yolo_s=round(t_yolo, 1), tracker_s=round(t_detect - t_yolo, 1), track_fps=fps_out * ratio, track_buffer_s=TRACK_BUFFER_S,
