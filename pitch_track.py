@@ -28,7 +28,7 @@ WORK_W = 1280          # largeur de travail (les videos 3440 px sont reduites)
 
 # --- Pelouse et lignes blanches -------------------------------------------------
 
-def field_mask(img, gap=14):
+def _field_mask_bottom(img, gap=14):
     """Pelouse : pour chaque colonne, on remonte depuis le bas tant que c'est de
     l'herbe (trous de moins de `gap` px toleres : lignes, joueurs), puis on lisse
     la limite haute (les arbres au-dessus des panneaux ne comptent pas)."""
@@ -58,6 +58,46 @@ def field_mask(img, gap=14):
     rows = np.arange(h)[:, None]
     f[:, xs] = (rows >= top[None, :]).astype(np.uint8) * 255
     return f
+
+
+def _field_mask_largest(img):
+    """Pelouse = plus grande zone verte de l'image, bouchee colonne par colonne
+    entre son haut et son bas (lignes, joueurs, bandes blanches compris). Ne
+    suppose pas que le bas de l'image est de l'herbe (bancs, grillage, public)."""
+    h, w = img.shape[:2]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    g = cv2.inRange(hsv, (18, 30, 35), (95, 255, 255))
+    g = cv2.morphologyEx(g, cv2.MORPH_CLOSE, np.ones((9, 21), np.uint8))
+    g = cv2.morphologyEx(g, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(g, 8)
+    f = np.zeros((h, w), np.uint8)
+    if n < 2:
+        return f
+    comp = lab == 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    cols = np.where(comp.any(0))[0]
+    if len(cols) < w * 0.2:
+        return f
+    top = np.full(w, h, int)
+    bot = np.full(w, -1, int)
+    top[cols] = median_filter(comp[:, cols].argmax(0), size=41, mode='nearest')
+    bot[cols] = median_filter(h - 1 - comp[::-1, cols].argmax(0), size=41, mode='nearest')
+    rows = np.arange(h)[:, None]
+    f[(rows >= top[None, :]) & (rows <= bot[None, :])] = 255
+    return f
+
+
+FIELD_MIN_SHARE = 0.25   # en dessous, le masque "depuis le bas" est juge rate
+
+
+def field_mask(img, gap=14):
+    """Pelouse. Methode d'origine (on remonte depuis le bas de l'image, vue Veo) ;
+    si elle trouve trop peu de pelouse (camera de tribune : bancs, grillage ou
+    public en bas de l'image), plus grande zone verte de l'image."""
+    f = _field_mask_bottom(img, gap)
+    if (f > 0).mean() >= FIELD_MIN_SHARE:
+        return f
+    f2 = _field_mask_largest(img)
+    return f2 if (f2 > 0).sum() > (f > 0).sum() else f
 
 
 def line_mask(img, field):
@@ -116,17 +156,53 @@ def homog_batch(C, P, cx, cy):
     return K @ M
 
 
+YARD = 0.9144
+FOOTBALL_HALF_W = 24.384      # demi-largeur d'un terrain de football americain (160 pieds / 2)
+
+
+def football_polylines(L, W):
+    """Traces d'un terrain de football americain centre sur le terrain de
+    soccer : lignes tous les 5 yards entre les lignes de but, lignes de touche
+    et lignes de fond (en-buts compris)."""
+    cx, cy, hw = L / 2.0, W / 2.0, FOOTBALL_HALF_W
+    P = [[(cx + k * YARD, cy - hw), (cx + k * YARD, cy + hw)] for k in range(-50, 51, 5)]
+    for s in (-1, 1):
+        P.append([(cx - 60 * YARD, cy + s * hw), (cx + 60 * YARD, cy + s * hw)])
+        P.append([(cx + s * 60 * YARD, cy - hw), (cx + s * 60 * YARD, cy + hw)])
+    return P
+
+
+def field_polylines(L, W, markings=None):
+    """Lignes sur lesquelles le calage s'appuie. markings="american_football" :
+    terrain partage, les lignes de football americain dominent l'image et
+    remplacent le trace de soccer."""
+    if markings == "american_football":
+        return football_polylines(L, W)
+    return pf.pitch_polylines(L, W)
+
+
+def _sample(polys, step):
+    pts = []
+    for pl in polys:
+        for (x0, y0), (x1, y1) in zip(pl[:-1], pl[1:]):
+            n = max(2, int(np.hypot(x1 - x0, y1 - y0) / step))
+            for k in range(n):
+                pts.append((x0 + k / n * (x1 - x0), y0 + k / n * (y1 - y0)))
+    return np.float64(pts)
+
+
 class PitchModel:
     """Lignes du terrain : points tous les metres, polylignes denses pour le
     dessin, et carte des distances a la ligne la plus proche (en metres)."""
     RES, PAD = 0.1, 25.0
 
-    def __init__(self, L, W):
+    def __init__(self, L, W, markings=None):
         self.L, self.W = L, W
-        s = pf.sample_pitch(1.0, L, W).astype(np.float64)
+        polys = field_polylines(L, W, markings)
+        s = _sample(polys, 1.0)
         self.samples = np.column_stack([s, np.ones(len(s))])
         self.dense = []
-        for pl in pf.pitch_polylines(L, W):
+        for pl in polys:
             pl = np.asarray(pl, float)
             seg = []
             for a, b in zip(pl[:-1], pl[1:]):
@@ -136,7 +212,7 @@ class PitchModel:
             self.dense.append(np.vstack(seg))
         gw, gh = int((L + 2 * self.PAD) / self.RES), int((W + 2 * self.PAD) / self.RES)
         canvas = np.zeros((gh, gw), np.uint8)
-        for pl in pf.pitch_polylines(L, W):
+        for pl in polys:
             p = ((np.asarray(pl) + self.PAD) / self.RES).astype(np.int32)
             cv2.polylines(canvas, [p], False, 255, 1)
         self.dt = cv2.distanceTransform(255 - canvas, cv2.DIST_L2, 5) * self.RES
@@ -343,9 +419,9 @@ class PitchTracker:
     - full(img) : image analysee, mouvement + recalage sur les lignes ; renvoie
       l'homographie terrain -> image (pixels de travail) ou None, et le score."""
 
-    def __init__(self, camera, L, W, verify_every=30, global_every=8):
+    def __init__(self, camera, L, W, verify_every=30, global_every=8, markings=None):
         self.C = np.asarray(camera, float)
-        self.model = PitchModel(L, W)
+        self.model = PitchModel(L, W, markings)
         self.p = None
         self.feat = None
         self.box = None
