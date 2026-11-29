@@ -56,3 +56,37 @@ def jump_frames(frames, max_speed=MAX_SPEED_MS, min_common=MIN_COMMON, max_gap_s
         else:
             ref_t, ref_pts = t, pts
     return flagged
+
+
+# --- Calage invraisemblable sur une image ------------------------------------------
+# Un calage faux mais declare bon projette les joueurs hors du terrain : ils
+# etaient alors tous ecartes comme du public, et l'image restait vide. Deux
+# signes simples, sans rapport avec le temps :
+# - la camera filme le jeu, donc le milieu de l'image tombe sur le terrain ;
+# - le detecteur voit surtout des joueurs, donc la plupart sont sur le terrain.
+
+VIEW_MARGIN_M = 5.0       # tolerance autour du terrain pour le milieu de l'image
+INSIDE_MARGIN_M = 2.0     # tolerance autour du terrain pour une personne
+MIN_PERSONS = 6           # en dessous, la part de personnes sur le terrain ne dit rien
+MIN_INSIDE_SHARE = 0.5    # part minimale des personnes sur le terrain
+
+
+def _inside(xy, L, W, margin):
+    return xy is not None and -margin <= xy[0] <= L + margin and -margin <= xy[1] <= W + margin
+
+
+def calibration_plausible(center_xy, persons_xy, L, W, view_margin=VIEW_MARGIN_M,
+                          inside_margin=INSIDE_MARGIN_M, min_persons=MIN_PERSONS,
+                          min_share=MIN_INSIDE_SHARE):
+    """Vrai si le calage d'une image est vraisemblable.
+    center_xy : position sur le terrain (metres) du milieu de l'image, ou None
+    si elle ne se projette pas ; persons_xy : positions des personnes (None =
+    non projetable). Fonction pure."""
+    if not _inside(center_xy, L, W, view_margin):
+        return False
+    pts = list(persons_xy)
+    if len(pts) >= min_persons:
+        inside = sum(1 for p in pts if _inside(p, L, W, inside_margin))
+        if inside < min_share * len(pts):
+            return False
+    return True

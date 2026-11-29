@@ -129,6 +129,9 @@ COACH_COLOR_TEAMS = os.environ.get("COACH_COLOR_TEAMS", "1") != "0"
 # non calee quand la vitesse mediane des joueurs depasse CALIB_JUMP_MS (m/s).
 # CALIB_JUMP_CHECK=0 = desactive.
 CALIB_JUMP_CHECK = os.environ.get("CALIB_JUMP_CHECK", "1") != "0"
+# Calage invraisemblable sur une image (voir calibcheck.calibration_plausible).
+# CALIB_VIEW_CHECK=0 = desactive.
+CALIB_VIEW_CHECK = os.environ.get("CALIB_VIEW_CHECK", "1") != "0"
 CALIB_JUMP_MS = float(os.environ.get("CALIB_JUMP_MS", str(calibcheck.MAX_SPEED_MS)))
 
 
@@ -856,6 +859,17 @@ def build_homography(calib):
     return H, float(np.mean(np.linalg.norm(proj - pit, axis=1)))
 
 
+def _to_pitch_or_none(Hf, u, v, size):
+    """Position sur le terrain d'un point de l'image, ou None si le calcul echoue."""
+    try:
+        xy = pitch_track.image_to_pitch(Hf, u, v, *size)
+    except np.linalg.LinAlgError:
+        return None
+    if xy is None or not np.all(np.isfinite(xy)):
+        return None
+    return float(xy[0]), float(xy[1])
+
+
 def to_pitch(H, u, v, L, W):
     if H is None:   # sans calage : approximation lineaire (ancien comportement)
         return u * L, v * W
@@ -1439,12 +1453,26 @@ def process(inp):
     margin = 2.0
     placed = []
     cal_flags = []
+    rejected = 0
     for i, (tt, pts) in enumerate(raw):
         Hf = per_frame_H.get(i, (None, None))[0]
+        proj = None
+        if Hf is not None:
+            # Calage invraisemblable (camera qui ne regarde pas le terrain, ou la
+            # plupart des personnes hors du terrain) : l'image est traitee comme
+            # non calee, et personne n'est ecarte.
+            proj = [_to_pitch_or_none(Hf, u, v, worker.size) for _, u, v, *_ in pts]
+            # personnes en jeu seulement : ni ballon, ni pistes immobiles ou hors pelouse
+            persons = [xy for xy, p in zip(proj, pts) if not p[3] and p[0] not in static]
+            center = _to_pitch_or_none(Hf, 0.5, 0.6, worker.size)
+            if CALIB_VIEW_CHECK and not calibcheck.calibration_plausible(center, persons, L, W):
+                per_frame_H[i] = (None, None)
+                Hf, proj = None, None
+                rejected += 1
         keep = []
-        for tid, u, v, ball, col, *rest in pts:
+        for k, (tid, u, v, ball, col, *rest) in enumerate(pts):
             if Hf is not None:
-                xy = pitch_track.image_to_pitch(Hf, u, v, *worker.size)
+                xy = proj[k]
                 if xy is None:
                     continue
                 x, y = xy
@@ -1455,6 +1483,11 @@ def process(inp):
             keep.append((tid, x, y, ball, col) + tuple(rest[:1]))
         placed.append((tt, keep))
         cal_flags.append(Hf is not None or H is not None)
+    timings["calib_rejected_frames"] = rejected
+    if pitch_info:
+        n_cal = sum(1 for Hx, _ in per_frame_H.values() if Hx is not None)
+        pitch_info.update(frames_calibrated=n_cal, frames_rejected=rejected,
+                          frames_calibrated_pct=round(100.0 * n_cal / max(1, len(raw)), 1))
 
     if TRACKER == "v2":
         # personnes immobiles (bancs, public) retirees avant le recollage
