@@ -85,8 +85,9 @@ def labels(feats, cen, margin=MARGIN):
 
 
 def split_points(times, labs, window_s=WINDOW_S, purity=PURITY, min_fill=MIN_FILL):
-    """Instants ou couper une piste : passage d'une periode stable d'une equipe
-    a une periode stable de l'autre. times croissants (s), labs dans {0, 1, -1}."""
+    """Instants ou couper une piste : passage d'une periode stable d'une couleur
+    a une periode stable d'une autre. times croissants (s) ; labs : 0 / 1 = equipe,
+    2 = autre couleur (arbitre, gardien), -1 = observation a ignorer."""
     t = np.asarray(times, float)
     lab = np.asarray(labs)
     n = len(t)
@@ -102,8 +103,10 @@ def split_points(times, labs, window_s=WINDOW_S, purity=PURITY, min_fill=MIN_FIL
         known = known[known >= 0]
         if len(known) < need:
             continue
-        share = float(known.mean())
-        cur = 1 if share >= purity else (0 if share <= 1 - purity else None)
+        cur = None
+        for cls in (0, 1, 2):
+            if float((known == cls).mean()) >= purity:
+                cur = cls
         if cur is None:
             continue
         if state is not None and cur != state:
@@ -148,7 +151,8 @@ def analyse(obs, frame_h, first_new_id=None):
         coded[tid] = (v, codes)
         if len(v) < 4:
             continue
-        c = split_points([x[0] for x in v], [x if x >= 0 else -1 for x in codes])
+        # autre couleur (-2) : classe 2, pour couper aussi arbitre <-> joueur
+        c = split_points([x[0] for x in v], [2 if x == -2 else x for x in codes])
         if c:
             cuts[tid] = c
     votes = {}
@@ -176,7 +180,7 @@ def find_cuts(obs, frame_h):
 OTHER = "other"          # couleur loin des deux equipes : arbitre, gardien
 
 
-def vote_team(v, min_obs=4, far_share=0.6, fill=0.5, majority=0.7):
+def vote_team(v, min_obs=4, far_share=0.6, fill=0.3, majority=0.7):
     """Equipe d'une piste d'apres ses votes [n0, n1, autre, exploitables] :
     0 ou 1, OTHER (arbitre, gardien), ou None (pas d'avis)."""
     if not v or v[3] < min_obs:
