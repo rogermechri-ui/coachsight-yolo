@@ -5,7 +5,7 @@ track_high_thresh: 0.25    # detections sures : premier appariement
 track_low_thresh: 0.1      # detections faibles (joueurs lointains, masques) : second appariement
 new_track_thresh: 0.25     # 0.4 au 1er essai : 13 joueurs visibles par image au lieu de 18
 track_buffer: 60           # une piste perdue reste recuperable 10 s (60 images a 6 i/s)
-match_thresh: 0.8
+match_thresh: 0.9          # 0.8 avant : lors des mouvements rapides de camera, un cadre qui a beaucoup bouge reste associe a sa piste
 fuse_score: True
 gmc_method: sparseOptFlow  # compensation du mouvement de la camera (panoramiques)
 proximity_thresh: 0.5
