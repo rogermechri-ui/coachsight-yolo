@@ -98,7 +98,31 @@ OCR_MIN_HEIGHT = int(os.environ.get("OCR_MIN_HEIGHT", "90"))
 # TRACKER=v1 revient a l'ancien suivi (plus proche voisin sur le terrain, 2 i/s).
 TRACKER = os.environ.get("TRACKER", "v2").strip().lower()
 TRACK_FPS = float(os.environ.get("TRACK_FPS", "6"))
-TRACKER_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "botsort_coachsight.yaml")
+TRACKER_BASE_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "botsort_coachsight.yaml")
+# Memoire d'une piste perdue, en secondes. Le reglage du suiveur compte en
+# images : il est recalcule d'apres TRACK_FPS pour rester a la meme duree
+# (10 s = 60 images a 6 i/s, 120 images a 12 i/s).
+TRACK_BUFFER_S = float(os.environ.get("TRACK_BUFFER_S", "10"))
+
+
+def tracker_config(base, fps, buffer_s, out_dir=None):
+    """Chemin du reglage du suiveur avec track_buffer = buffer_s * fps images.
+    Rend `base` tel quel si la valeur est deja la bonne ou si la ligne manque."""
+    import re
+    frames = max(1, int(round(buffer_s * fps)))
+    with open(base) as f:
+        text = f.read()
+    m = re.search(r"^track_buffer:\s*(\d+)", text, flags=re.M)
+    if not m or int(m.group(1)) == frames:
+        return base
+    text = text[:m.start()] + "track_buffer: %d" % frames + text[m.end():]
+    fd, path = tempfile.mkstemp(suffix=".yaml", prefix="botsort_", dir=out_dir)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return path
+
+
+TRACKER_CFG = tracker_config(TRACKER_BASE_CFG, TRACK_FPS, TRACK_BUFFER_S)
 GMC_WIDTH = int(os.environ.get("GMC_WIDTH", "640"))       # largeur de travail de la compensation de mouvement
 TRACK_STITCH_S = float(os.environ.get("TRACK_STITCH_S", "8"))       # trou maximal recolle
 TRACK_STITCH_COLOR = float(os.environ.get("TRACK_STITCH_COLOR", "28"))
@@ -823,7 +847,7 @@ def track(source, windows, fps_out, timings):
     static |= off_grass
     timings.update(static_tracks=len(static), static_sample=sample, off_grass_tracks=len(off_grass))
     timings.update(read_s=round(t_read, 1), detect_s=round(t_detect, 1), ball_zoom_hits=n_zoom,
-                   yolo_s=round(t_yolo, 1), tracker_s=round(t_detect - t_yolo, 1), track_fps=fps_out * ratio,
+                   yolo_s=round(t_yolo, 1), tracker_s=round(t_detect - t_yolo, 1), track_fps=fps_out * ratio, track_buffer_s=TRACK_BUFFER_S,
                    color_s=round(t_color, 1), ocr_s=round(t_ocr, 1),
                    numbers_read=sum(sum(c.values()) for c in votes.values()))
     return raw, votes, static
