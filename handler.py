@@ -582,12 +582,12 @@ def video_end(cap):
     return n / vfps if n > 0 and vfps > 0 else None
 
 
-def _pitch_slice(camera, L, W, source, slices, fps_out, k, out):
+def _pitch_slice(camera, L, W, source, slices, fps_out, k, out, markings=None):
     """Processus de calage d'une tranche du match : il lit lui-meme sa partie de
     la video (decodage en parallele) et renvoie l'homographie de chaque image
     analysee, reperee par son instant t (memes instants que la detection)."""
     cv2.setNumThreads(1)
-    tracker = pitch_track.PitchTracker(camera, L, W)
+    tracker = pitch_track.PitchTracker(camera, L, W, markings=markings)
     H, size, err, n_full = {}, None, None, 0
     t0 = time.time()
     try:
@@ -624,7 +624,7 @@ class PitchWorker:
     relit sa tranche de la video et la cale seul (il se cale au debut de sa
     tranche). Resultat : l'homographie terrain -> image de chaque image analysee."""
 
-    def __init__(self, camera, L, W, windows, source, fps_out):
+    def __init__(self, camera, L, W, windows, source, fps_out, markings=None):
         import multiprocessing as mp
         ctx = mp.get_context("fork")     # pas "spawn" : il rechargerait tout le moteur
         total = sum(we - ws for ws, we in windows)
@@ -657,7 +657,7 @@ class PitchWorker:
                 al.append((ws_read, b, wid, a, bb))
             aligned.append(al)
         self.out = ctx.Queue()
-        self.procs = [ctx.Process(target=_pitch_slice, args=(camera, L, W, source, sl, fps_out, k, self.out),
+        self.procs = [ctx.Process(target=_pitch_slice, args=(camera, L, W, source, sl, fps_out, k, self.out, markings),
                                   daemon=True) for sl in aligned if sl]
         for pr in self.procs:
             pr.start()
@@ -928,6 +928,27 @@ def estimate_camera(source, windows, L, W):
     """Position de la camera estimee sur la video elle-meme (camera fixe type Veo)."""
     return pitch_track.estimate_camera(camera_frames(source, windows), L, W,
                                        log=lambda s: print(s, flush=True))
+
+
+# Essai (moteur de test) : reglages du terrain forces pour une video donnee, sans
+# passer par le site. PITCH_OVERRIDE = liste JSON de
+# {"url_contains": "...", "length": .., "width": .., "camera": [x, y, z], "markings": "american_football"}.
+PITCH_OVERRIDE = os.environ.get("PITCH_OVERRIDE", "")
+
+
+def pitch_override(url, raw=None):
+    """Champs de `pitch` forces pour cette video (dict), ou {}. Jamais bloquant."""
+    raw = PITCH_OVERRIDE if raw is None else raw
+    if not raw:
+        return {}
+    try:
+        for rule in json.loads(raw):
+            key = rule.get("url_contains")
+            if key and key in str(url):
+                return {k: rule[k] for k in ("length", "width", "camera", "markings") if k in rule}
+    except (ValueError, TypeError, AttributeError):
+        return {}
+    return {}
 
 
 def pitch_camera(inp):
@@ -1401,10 +1422,18 @@ SIDE_MIN_CONF = 0.4       # 70 % des images d'accord
 def process(inp):
     url, start, end = inp["video_url"], float(inp.get("start_s", 0)), float(inp["end_s"])
     fps_out = min(float(inp.get("fps", SAMPLE_FPS)), SAMPLE_FPS)
+    override = pitch_override(url)
+    if override:
+        inp = dict(inp, pitch=dict(inp.get("pitch") or {}, **override))
     pitch = inp.get("pitch") or {}
     L, W = float(pitch.get("length", PITCH_L)), float(pitch.get("width", PITCH_W))
+    markings = pitch.get("markings") if pitch.get("markings") in ("american_football",) else None
     H, calib_err = build_homography(inp.get("pitch_calibration"))
     timings = {}
+    if override:
+        timings["pitch_override"] = sorted(override)
+    if markings:
+        timings["pitch_markings"] = markings
     clock = job_clock = time.time()
     cap, tmp, mode, why = open_video(url, start)
     timings["open_s"] = round(time.time() - clock, 1)
@@ -1434,7 +1463,7 @@ def process(inp):
         camera_info = {"source": "auto", **cinfo}
         timings["camera_s"] = round(time.time() - clock, 1)
     clock = time.time()
-    worker = PitchWorker(camera, L, W, windows, tmp or url, fps_out) if camera is not None else None
+    worker = PitchWorker(camera, L, W, windows, tmp or url, fps_out, markings) if camera is not None else None
     raw, votes, static = track(tmp or url, windows, fps_out, timings)
     expected = int(sum(we - ws for ws, we in windows) * fps_out) + len(windows)
     # Lecture directe interrompue (coupure reseau) : on recommence a partir
@@ -1447,7 +1476,7 @@ def process(inp):
         timings["video_mode"] = "download"
         if worker:
             worker.finish()
-            worker = PitchWorker(camera, L, W, windows, tmp, fps_out)
+            worker = PitchWorker(camera, L, W, windows, tmp, fps_out, markings)
         raw, votes, static = track(tmp or url, windows, fps_out, timings)
     timings["tracking_s"] = round(time.time() - clock, 1)
     timings["video_decoder"] = _DECODER_OK.get("used", "cv2")
