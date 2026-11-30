@@ -138,6 +138,10 @@ TEAM_HUE_MAX = float(os.environ.get("TEAM_HUE_MAX", "30"))
 # Personnes hors du jeu (bancs, remplacants, staff, public, arbitres assistants) :
 # pistes qui restent le long ou au-dela d'une ligne du terrain.
 OFF_PITCH_DEPTH_M = float(os.environ.get("OFF_PITCH_DEPTH_M", "3"))
+# Marge hors des lignes avant d'ecarter une personne (m) ; plus large du cote
+# de la camera (touche la plus proche, y > largeur), ou le calage deborde.
+PITCH_MARGIN_M = float(os.environ.get("PITCH_MARGIN_M", "2"))
+PITCH_NEAR_MARGIN_M = float(os.environ.get("PITCH_NEAR_MARGIN_M", "4"))
 # Personnes immobiles (bancs, public, staff) reperees dans l'image, sans calage :
 # le mouvement de la camera est retire, puis on mesure la vitesse propre de
 # chaque piste en hauteurs de personne par seconde (1 hauteur ~ 1,8 m). Une piste
@@ -952,6 +956,18 @@ def apply_split_teams(track_team, votes, min_common=6):
     return out, info
 
 
+def compact_track_ids(placed):
+    """{numero interne: 1, 2, 3...} dans l'ordre d'apparition des joueurs
+    (ballon et points sans piste exclus)."""
+    out = {}
+    for _, pts in placed:
+        for p in pts:
+            tid, ball = p[0], p[3]
+            if not ball and tid >= 0 and tid not in out:
+                out[tid] = len(out) + 1
+    return out
+
+
 def set_gmc_downscale(gmc, want):
     """Regle la reduction d'image de la compensation du mouvement de camera.
     Le suiveur garde l'image precedente a l'ancienne taille : si on change la
@@ -1591,8 +1607,11 @@ def process(inp):
     # qui relit des images dans les fenetres chaudes ; elle est supprimee plus bas.
 
     # Positions en metres ; avec calage, tout ce qui est hors du terrain
-    # (public, bancs, arbitres de touche) est ecarte.
-    margin = 2.0
+    # (public, bancs, arbitres de touche) est ecarte. Cote camera, le calage
+    # place les joueurs proches de la touche 2 a 4 m trop loin (joueur reel
+    # efface sur Warren) : marge plus large de ce cote seulement.
+    margin = PITCH_MARGIN_M
+    near_margin = max(PITCH_MARGIN_M, PITCH_NEAR_MARGIN_M)
     placed = []
     cal_flags = []
     rejected = 0
@@ -1620,7 +1639,7 @@ def process(inp):
                 x, y = xy
             else:
                 x, y = to_pitch(H, u, v, L, W)
-            if (Hf is not None or H is not None) and not (-margin <= x <= L + margin and -margin <= y <= W + margin):
+            if (Hf is not None or H is not None) and not (-margin <= x <= L + margin and -margin <= y <= W + near_margin):
                 continue
             keep.append((tid, x, y, ball, col) + tuple(rest[:1]))
         placed.append((tt, keep))
@@ -1691,13 +1710,16 @@ def process(inp):
     tracks = []
     seen = {}
     frames = []
+    # Numeros affiches 1, 2, 3... dans l'ordre d'apparition (les numeros
+    # internes du suiveur et des morceaux coupes sont grands et illisibles).
+    compact = compact_track_ids(placed)
     for i, ((tt, pts), cal) in enumerate(zip(placed, cal_flags)):
         out = []
         for tid, x, y, ball, col, *rest in pts:
             team = track_team.get(tid) if tid >= 0 else color_team(col)
             num = None if ball else numbers.get(tid)
             pt = {
-                "trackId": tid, "team": team,
+                "trackId": compact.get(tid, tid), "team": team,
                 "x": round(float(x), 2), "y": round(float(y), 2),
                 "ball": ball,
                 "number": num,
@@ -1709,7 +1731,7 @@ def process(inp):
             out.append(pt)
             if not ball and tid >= 0 and tid not in seen:
                 seen[tid] = True
-                tracks.append({"track_id": tid, "team": team, "number": num})
+                tracks.append({"track_id": compact.get(tid, tid), "team": team, "number": num})
         # Calage degenere (tous les joueurs projetes au meme endroit) : image
         # marquee non calee, pour le site comme pour les mesures tactiques.
         ok = bool(cal) and positions_plausible([(p["x"], p["y"]) for p in out if not p["ball"]])
