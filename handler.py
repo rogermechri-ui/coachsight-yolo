@@ -20,9 +20,11 @@ from ultralytics import YOLO
 import pitch_fit
 import pitch_track
 import actors
+import annotation
 import calibcheck
 import coachteams
 import pitchmask
+import teamsplit
 import ball as ballmod   # 'ball' est deja une variable locale du suivi
 import hot
 from safe import scrub, check_inputs, check_url, ffmpeg_protocols, max_video_bytes, check_size
@@ -33,6 +35,17 @@ except Exception:  # OCR indisponible : le suivi continue sans numeros
     pytesseract = None
 
 MODEL = YOLO(os.environ.get("YOLO_MODEL", "yolov8m.pt"))
+# Detecteur CoachSight a 3 classes (joueur, gardien, arbitre), utilise UNIQUEMENT pour
+# pre-annoter les lots d'annotation. Present seulement dans l'image du moteur de test ;
+# ANNOTATION_MODEL=off le desactive. Le suivi et l'analyse gardent MODEL.
+_ANN_PATH = os.environ.get("ANNOTATION_MODEL", "/app/models/coachsight-detecteur-v2.pt")
+ANNOTATION_MODEL = YOLO(_ANN_PATH) if _ANN_PATH != "off" and os.path.exists(_ANN_PATH) else None
+# Detecteur CoachSight v2 pour SUIVRE les personnes (a la place de yolov8m, moins bon :
+# mAP50 « personne » 0,98 contre 0,83 sur un match jamais vu). Desactive par defaut :
+# TRACK_DETECTOR=/app/models/coachsight-detecteur-v2.pt l'active. Le ballon reste detecte
+# par MODEL (yolov8m, classe 32) ; joueur, gardien et arbitre sont suivis comme personnes.
+_TRK_PATH = os.environ.get("TRACK_DETECTOR", "off")
+PERSON_MODEL = YOLO(_TRK_PATH) if _TRK_PATH != "off" and os.path.exists(_TRK_PATH) else None
 PITCH_L, PITCH_W = 105.0, 68.0
 SAMPLE_FPS = float(os.environ.get("SAMPLE_FPS", "2"))
 READ_NUMBERS = os.environ.get("READ_NUMBERS", "0") != "0"
@@ -86,7 +99,31 @@ OCR_MIN_HEIGHT = int(os.environ.get("OCR_MIN_HEIGHT", "90"))
 # TRACKER=v1 revient a l'ancien suivi (plus proche voisin sur le terrain, 2 i/s).
 TRACKER = os.environ.get("TRACKER", "v2").strip().lower()
 TRACK_FPS = float(os.environ.get("TRACK_FPS", "6"))
-TRACKER_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "botsort_coachsight.yaml")
+TRACKER_BASE_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "botsort_coachsight.yaml")
+# Memoire d'une piste perdue, en secondes. Le reglage du suiveur compte en
+# images : il est recalcule d'apres TRACK_FPS pour rester a la meme duree
+# (10 s = 60 images a 6 i/s, 120 images a 12 i/s).
+TRACK_BUFFER_S = float(os.environ.get("TRACK_BUFFER_S", "10"))
+
+
+def tracker_config(base, fps, buffer_s, out_dir=None):
+    """Chemin du reglage du suiveur avec track_buffer = buffer_s * fps images.
+    Rend `base` tel quel si la valeur est deja la bonne ou si la ligne manque."""
+    import re
+    frames = max(1, int(round(buffer_s * fps)))
+    with open(base) as f:
+        text = f.read()
+    m = re.search(r"^track_buffer:\s*(\d+)", text, flags=re.M)
+    if not m or int(m.group(1)) == frames:
+        return base
+    text = text[:m.start()] + "track_buffer: %d" % frames + text[m.end():]
+    fd, path = tempfile.mkstemp(suffix=".yaml", prefix="botsort_", dir=out_dir)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return path
+
+
+TRACKER_CFG = tracker_config(TRACKER_BASE_CFG, TRACK_FPS, TRACK_BUFFER_S)
 GMC_WIDTH = int(os.environ.get("GMC_WIDTH", "640"))       # largeur de travail de la compensation de mouvement
 TRACK_STITCH_S = float(os.environ.get("TRACK_STITCH_S", "8"))       # trou maximal recolle
 TRACK_STITCH_COLOR = float(os.environ.get("TRACK_STITCH_COLOR", "28"))
@@ -111,12 +148,23 @@ STATIC_SPEED = float(os.environ.get("STATIC_SPEED", "0.25"))
 # Pelouse visible : une piste dont les pieds sont rarement sur la pelouse (public,
 # banc, staff) est retiree. 0 = desactive.
 GRASS_FILTER = os.environ.get("GRASS_FILTER", "1") != "0"
+# Coupure des pistes quand le maillot change durablement (echange de deux
+# joueurs d'equipes opposees a un croisement) ; couleur mesuree TEAM_SPLIT_FPS fois par seconde.
+TEAM_SPLIT = os.environ.get("TEAM_SPLIT", "1") != "0"
+TEAM_SPLIT_FPS = float(os.environ.get("TEAM_SPLIT_FPS", "6"))
+TEAM_SPLIT_ID_BASE = 500000000     # identifiants des morceaux crees par la coupure
+# La meme mesure de couleur sert au recollage (pas de recollage entre deux
+# equipes) et a l'equipe de chaque piste (elle prime sur l'ancienne mesure).
+TEAM_FROM_SPLIT = os.environ.get("TEAM_FROM_SPLIT", "1") != "0"
 # Equipes a partir des couleurs de maillot saisies par le coach. 0 = desactive.
 COACH_COLOR_TEAMS = os.environ.get("COACH_COLOR_TEAMS", "1") != "0"
 # Calage qui saute d'une image a l'autre (camera qui suit le jeu) : image declaree
 # non calee quand la vitesse mediane des joueurs depasse CALIB_JUMP_MS (m/s).
 # CALIB_JUMP_CHECK=0 = desactive.
 CALIB_JUMP_CHECK = os.environ.get("CALIB_JUMP_CHECK", "1") != "0"
+# Calage invraisemblable sur une image (voir calibcheck.calibration_plausible).
+# CALIB_VIEW_CHECK=0 = desactive.
+CALIB_VIEW_CHECK = os.environ.get("CALIB_VIEW_CHECK", "1") != "0"
 CALIB_JUMP_MS = float(os.environ.get("CALIB_JUMP_MS", str(calibcheck.MAX_SPEED_MS)))
 
 
@@ -543,12 +591,12 @@ def video_end(cap):
     return n / vfps if n > 0 and vfps > 0 else None
 
 
-def _pitch_slice(camera, L, W, source, slices, fps_out, k, out):
+def _pitch_slice(camera, L, W, source, slices, fps_out, k, out, markings=None):
     """Processus de calage d'une tranche du match : il lit lui-meme sa partie de
     la video (decodage en parallele) et renvoie l'homographie de chaque image
     analysee, reperee par son instant t (memes instants que la detection)."""
     cv2.setNumThreads(1)
-    tracker = pitch_track.PitchTracker(camera, L, W)
+    tracker = pitch_track.PitchTracker(camera, L, W, markings=markings)
     H, size, err, n_full = {}, None, None, 0
     t0 = time.time()
     try:
@@ -585,7 +633,7 @@ class PitchWorker:
     relit sa tranche de la video et la cale seul (il se cale au debut de sa
     tranche). Resultat : l'homographie terrain -> image de chaque image analysee."""
 
-    def __init__(self, camera, L, W, windows, source, fps_out):
+    def __init__(self, camera, L, W, windows, source, fps_out, markings=None):
         import multiprocessing as mp
         ctx = mp.get_context("fork")     # pas "spawn" : il rechargerait tout le moteur
         total = sum(we - ws for ws, we in windows)
@@ -618,7 +666,7 @@ class PitchWorker:
                 al.append((ws_read, b, wid, a, bb))
             aligned.append(al)
         self.out = ctx.Queue()
-        self.procs = [ctx.Process(target=_pitch_slice, args=(camera, L, W, source, sl, fps_out, k, self.out),
+        self.procs = [ctx.Process(target=_pitch_slice, args=(camera, L, W, source, sl, fps_out, k, self.out, markings),
                                   daemon=True) for sl in aligned if sl]
         for pr in self.procs:
             pr.start()
@@ -662,18 +710,27 @@ def track(source, windows, fps_out, timings):
     n_zoom = 0       # ballons trouves par la deuxieme passe (BALL_ZOOM)
     t_yolo = 0.0     # part du modele (preparation + reseau + tri) dans t_detect ; le reste = suivi
     MODEL.predictor = None   # repart d'un suivi vierge (cas d'une 2e tentative)
+    if PERSON_MODEL is not None:
+        PERSON_MODEL.predictor = None
     crop = None     # zone utile de l'image (sans les bandes noires), fixee a la 1re image
     v2 = TRACKER == "v2"
     # v2 : images lues TRACK_FPS fois par seconde pour le suivi ; seules celles
     # de la grille a fps_out (2/s) sont gardees dans les resultats.
     ratio = max(1, int(round(TRACK_FPS / fps_out))) if v2 else 1
     warps = []        # mouvements de camera (2x3) depuis la derniere image gardee
+    gmc_failed = [0]  # images ou la compensation du mouvement de camera a echoue
     motion = {}       # piste -> [(t, x, y stabilises, hauteur)] pour reperer les immobiles
     on_grass = {}     # piste -> [pieds sur la pelouse ? par image] (filtre pelouse)
+    split_obs = {}    # piste -> [(t, repartition des couleurs du maillot, hauteur du cadre)]
+    split_step = max(1, int(round(TRACK_FPS / max(TEAM_SPLIT_FPS, 0.1)))) if v2 else 1
+    t_split = 0.0
+    frame_h = 0
     for wi, (ws, we) in enumerate(windows):
         clock = time.time()
         if v2:
             MODEL.predictor = None       # suivi vierge a chaque periode (mi-temps)
+            if PERSON_MODEL is not None:
+                PERSON_MODEL.predictor = None
         G = np.eye(3)    # image de reference de la periode -> image courante
         warps.clear()
         k = -1
@@ -691,15 +748,21 @@ def track(source, windows, fps_out, timings):
             if v2:
                 # Suivi BoT-SORT dans l'image : la compensation du mouvement de la
                 # camera et l'apparence gardent l'identite d'un joueur entre images.
-                res = MODEL.track(frame[y0:y1, x0:x1], classes=[0, 32], conf=0.1, persist=True,
-                                  tracker=TRACKER_CFG, imgsz=YOLO_IMGSZ, verbose=False)[0]
+                trk = PERSON_MODEL if PERSON_MODEL is not None else MODEL
+                res = trk.track(frame[y0:y1, x0:x1], classes=[0, 1, 2] if PERSON_MODEL is not None else [0, 32],
+                                conf=0.1, persist=True,
+                                tracker=TRACKER_CFG, imgsz=YOLO_IMGSZ, verbose=False)[0]
                 try:     # compensation du mouvement sur une image reduite (~640 px) : rapide
-                    gmc = MODEL.predictor.trackers[0].gmc
-                    gmc.downscale = max(2, (x1 - x0) // GMC_WIDTH)
+                    gmc = trk.predictor.trackers[0].gmc
+                    set_gmc_downscale(gmc, max(2, (x1 - x0) // GMC_WIDTH))
                     if not getattr(gmc, "_cs_logged", False):
                         # on garde aussi le mouvement de camera calcule par le suivi
                         def _apply(img, dets=None, _orig=gmc.apply):
-                            W_ = _orig(img, dets)
+                            try:
+                                W_ = _orig(img, dets)
+                            except Exception:
+                                gmc_failed[0] += 1    # le suiveur retombe sur « camera fixe »
+                                raise
                             warps.append(np.asarray(W_, dtype=float))
                             return W_
                         gmc.apply = _apply
@@ -712,8 +775,23 @@ def track(source, windows, fps_out, timings):
                 # sont attribues ensuite, sur le terrain (assign_ids).
                 res = MODEL.predict(frame[y0:y1, x0:x1], classes=[0, 32], conf=0.25,
                                     imgsz=YOLO_IMGSZ, verbose=False)[0]
+            ball_res = None
+            if v2 and PERSON_MODEL is not None and keep_frame:
+                # le detecteur CoachSight n'a pas de classe ballon : on garde celui de MODEL
+                ball_res = MODEL.predict(frame[y0:y1, x0:x1], classes=[32], conf=0.1,
+                                         imgsz=YOLO_IMGSZ, verbose=False)[0]
             t_detect += time.time() - c
             t_yolo += sum((getattr(res, "speed", None) or {}).values()) / 1000.0
+            if ball_res is not None:
+                t_yolo += sum((getattr(ball_res, "speed", None) or {}).values()) / 1000.0
+            if v2 and TEAM_SPLIT and k % split_step == 0 and res.boxes is not None and res.boxes.id is not None:
+                c = time.time()
+                frame_h = h
+                for box, tid in zip(res.boxes.xyxy.tolist(), res.boxes.id.tolist()):
+                    box = [box[0] + x0, box[1] + y0, box[2] + x0, box[3] + y0]
+                    split_obs.setdefault(int(tid) + wi * 1000000, []).append(
+                        (t, teamsplit.shirt_hist(frame, box, GRASS_HUE_MIN), box[3] - box[1]))
+                t_split += time.time() - c
             if not keep_frame:
                 clock = time.time()
                 continue
@@ -733,9 +811,19 @@ def track(source, windows, fps_out, timings):
                     Ginv = np.linalg.inv(G)
                 except np.linalg.LinAlgError:
                     G, Ginv = np.eye(3), np.eye(3)
+            dets = []
             if res.boxes is not None:
                 ids = res.boxes.id.tolist() if res.boxes.id is not None else [None] * len(res.boxes)
                 for box, cls, tid in zip(res.boxes.xyxy.tolist(), res.boxes.cls.tolist(), ids):
+                    # joueur / gardien / arbitre (detecteur CoachSight) = personne (classe 0)
+                    dets.append((box, 0 if PERSON_MODEL is not None else cls, tid))
+            if ball_res is not None and ball_res.boxes is not None and len(ball_res.boxes) > 0:
+                # un seul ballon par image : le plus sur (la detection seule en renvoie
+                # plusieurs candidats, le suivi integre de MODEL n'en gardait presque aucun)
+                bi = int(np.argmax(ball_res.boxes.conf.tolist()))
+                dets.append((ball_res.boxes.xyxy.tolist()[bi], 32, None))
+            if dets:
+                for box, cls, tid in dets:
                     box = [box[0] + x0, box[1] + y0, box[2] + x0, box[3] + y0]
                     ball = int(cls) == 32
                     cx, cy = (box[0] + box[2]) / 2, box[3] if not ball else (box[1] + box[3]) / 2
@@ -783,12 +871,28 @@ def track(source, windows, fps_out, timings):
                 sample.append([round(ms[0][0], 1), round(ms[-1][0], 1), round(ms[0][4], 3), round(ms[0][5], 3)])
     off_grass = pitchmask.off_pitch_tracks(on_grass) if GRASS_FILTER else set()
     static |= off_grass
+    n_cut_tracks = n_cuts = 0
+    split_votes = {}
+    if v2 and TEAM_SPLIT and split_obs:
+        c = time.time()
+        try:
+            cuts, split_votes = teamsplit.analyse(split_obs, frame_h, TEAM_SPLIT_ID_BASE)
+            raw, children = teamsplit.apply_cuts(raw, cuts, TEAM_SPLIT_ID_BASE)
+            n_cut_tracks, n_cuts = len(cuts), sum(len(v) for v in cuts.values())
+            for tid, kids in children.items():
+                if tid in static:          # banc, public : les morceaux le restent
+                    static.update(kids)
+        except Exception as e:             # jamais bloquant
+            timings["team_split_error"] = scrub(e, 200)
+        t_split += time.time() - c
+    timings.update(team_split_tracks=n_cut_tracks, team_split_cuts=n_cuts, team_split_s=round(t_split, 1))
     timings.update(static_tracks=len(static), static_sample=sample, off_grass_tracks=len(off_grass))
     timings.update(read_s=round(t_read, 1), detect_s=round(t_detect, 1), ball_zoom_hits=n_zoom,
-                   yolo_s=round(t_yolo, 1), tracker_s=round(t_detect - t_yolo, 1), track_fps=fps_out * ratio,
+                   yolo_s=round(t_yolo, 1), tracker_s=round(t_detect - t_yolo, 1), track_fps=fps_out * ratio, track_buffer_s=TRACK_BUFFER_S,
+                   gmc_failed_frames=gmc_failed[0],
                    color_s=round(t_color, 1), ocr_s=round(t_ocr, 1),
                    numbers_read=sum(sum(c.values()) for c in votes.values()))
-    return raw, votes, static
+    return raw, votes, static, split_votes
 
 
 def play_windows(inp, start, end):
@@ -819,6 +923,60 @@ def build_homography(calib):
         return None, None
     proj = cv2.perspectiveTransform(img.reshape(-1, 1, 2), H).reshape(-1, 2)
     return H, float(np.mean(np.linalg.norm(proj - pit, axis=1)))
+
+
+def apply_split_teams(track_team, votes, min_common=6):
+    """Equipe de chaque piste d'apres la repartition des couleurs du maillot
+    (teamsplit), qui prime sur l'ancienne mesure. Les deux groupes de teamsplit
+    n'ont pas d'ordre : on les relie aux equipes 0 / 1 deja trouvees par accord
+    majoritaire sur les pistes communes. Trop peu de pistes communes : rien ne
+    change. Renvoie (track_team, compteurs pour timings)."""
+    split = {tid: teamsplit.vote_team(v) for tid, v in votes.items()}
+    same = sum(1 for tid, tm in split.items() if tm in (0, 1) and track_team.get(tid) == tm)
+    diff = sum(1 for tid, tm in split.items() if tm in (0, 1) and track_team.get(tid) == 1 - tm)
+    info = {"teams_split_common": same + diff, "teams_split_changed": 0, "teams_split_other": 0}
+    if same + diff < min_common or same == diff:
+        return track_team, info
+    flip = diff > same
+    out = dict(track_team)
+    for tid, tm in split.items():
+        if tm in (0, 1):
+            new = 1 - tm if flip else tm
+            if out.get(tid) != new:
+                info["teams_split_changed"] += 1
+            out[tid] = new
+        elif tm == teamsplit.OTHER:
+            if out.get(tid) is not None:
+                info["teams_split_other"] += 1
+            out[tid] = None
+    return out, info
+
+
+def set_gmc_downscale(gmc, want):
+    """Regle la reduction d'image de la compensation du mouvement de camera.
+    Le suiveur garde l'image precedente a l'ancienne taille : si on change la
+    reduction sans l'oublier, la comparaison des deux images echoue a chaque
+    image (tailles differentes), le suiveur retombe en silence sur « camera
+    fixe » et perd les joueurs pendant les panoramiques. On repart donc de zero
+    quand la valeur change. Renvoie True si elle a change."""
+    if getattr(gmc, "downscale", None) == want:
+        return False
+    gmc.downscale = want
+    reset = getattr(gmc, "reset_params", None)
+    if callable(reset):
+        reset()
+    return True
+
+
+def _to_pitch_or_none(Hf, u, v, size):
+    """Position sur le terrain d'un point de l'image, ou None si le calcul echoue."""
+    try:
+        xy = pitch_track.image_to_pitch(Hf, u, v, *size)
+    except np.linalg.LinAlgError:
+        return None
+    if xy is None or not np.all(np.isfinite(xy)):
+        return None
+    return float(xy[0]), float(xy[1])
 
 
 def to_pitch(H, u, v, L, W):
@@ -855,6 +1013,27 @@ def estimate_camera(source, windows, L, W):
     """Position de la camera estimee sur la video elle-meme (camera fixe type Veo)."""
     return pitch_track.estimate_camera(camera_frames(source, windows), L, W,
                                        log=lambda s: print(s, flush=True))
+
+
+# Essai (moteur de test) : reglages du terrain forces pour une video donnee, sans
+# passer par le site. PITCH_OVERRIDE = liste JSON de
+# {"url_contains": "...", "length": .., "width": .., "camera": [x, y, z], "markings": "american_football"}.
+PITCH_OVERRIDE = os.environ.get("PITCH_OVERRIDE", "")
+
+
+def pitch_override(url, raw=None):
+    """Champs de `pitch` forces pour cette video (dict), ou {}. Jamais bloquant."""
+    raw = PITCH_OVERRIDE if raw is None else raw
+    if not raw:
+        return {}
+    try:
+        for rule in json.loads(raw):
+            key = rule.get("url_contains")
+            if key and key in str(url):
+                return {k: rule[k] for k in ("length", "width", "camera", "markings") if k in rule}
+    except (ValueError, TypeError, AttributeError):
+        return {}
+    return {}
 
 
 def pitch_camera(inp):
@@ -928,7 +1107,7 @@ def _team_feat(col):
 
 
 def stitch_tracks(placed, cal_flags, max_gap_s=TRACK_STITCH_S, speed=8.0, slack=3.0,
-                  col_max=TRACK_STITCH_COLOR):
+                  col_max=TRACK_STITCH_COLOR, team_of=None):
     """Recolle les morceaux de piste d'un meme joueur (perdu derriere un autre,
     sorti puis revenu dans l'image) : un morceau qui se termine et un autre qui
     commence peu apres, a une distance atteignable en courant, avec un maillot de
@@ -960,6 +1139,10 @@ def stitch_tracks(placed, cal_flags, max_gap_s=TRACK_STITCH_S, speed=8.0, slack=
             db = info[b]
             if da["c1"] != db["c0"]:
                 continue
+            if team_of:      # equipes connues et differentes : jamais le meme joueur
+                ta, tb = team_of.get(a), team_of.get(b)
+                if ta is not None and tb is not None and ta != tb:
+                    continue
             gap = db["t0"] - da["t1"]
             reach = slack + speed * gap
             dist = float(np.hypot(da["p1"][0] - db["p0"][0], da["p1"][1] - db["p0"][1]))
@@ -1328,10 +1511,18 @@ SIDE_MIN_CONF = 0.4       # 70 % des images d'accord
 def process(inp):
     url, start, end = inp["video_url"], float(inp.get("start_s", 0)), float(inp["end_s"])
     fps_out = min(float(inp.get("fps", SAMPLE_FPS)), SAMPLE_FPS)
+    override = pitch_override(url)
+    if override:
+        inp = dict(inp, pitch=dict(inp.get("pitch") or {}, **override))
     pitch = inp.get("pitch") or {}
     L, W = float(pitch.get("length", PITCH_L)), float(pitch.get("width", PITCH_W))
+    markings = pitch.get("markings") if pitch.get("markings") in ("american_football",) else None
     H, calib_err = build_homography(inp.get("pitch_calibration"))
     timings = {}
+    if override:
+        timings["pitch_override"] = sorted(override)
+    if markings:
+        timings["pitch_markings"] = markings
     clock = job_clock = time.time()
     cap, tmp, mode, why = open_video(url, start)
     timings["open_s"] = round(time.time() - clock, 1)
@@ -1361,8 +1552,8 @@ def process(inp):
         camera_info = {"source": "auto", **cinfo}
         timings["camera_s"] = round(time.time() - clock, 1)
     clock = time.time()
-    worker = PitchWorker(camera, L, W, windows, tmp or url, fps_out) if camera is not None else None
-    raw, votes, static = track(tmp or url, windows, fps_out, timings)
+    worker = PitchWorker(camera, L, W, windows, tmp or url, fps_out, markings) if camera is not None else None
+    raw, votes, static, split_votes = track(tmp or url, windows, fps_out, timings)
     expected = int(sum(we - ws for ws, we in windows) * fps_out) + len(windows)
     # Lecture directe interrompue (coupure reseau) : on recommence a partir
     # d'une copie complete de la video pour ne rien perdre.
@@ -1374,8 +1565,8 @@ def process(inp):
         timings["video_mode"] = "download"
         if worker:
             worker.finish()
-            worker = PitchWorker(camera, L, W, windows, tmp, fps_out)
-        raw, votes, static = track(tmp or url, windows, fps_out, timings)
+            worker = PitchWorker(camera, L, W, windows, tmp, fps_out, markings)
+        raw, votes, static, split_votes = track(tmp or url, windows, fps_out, timings)
     timings["tracking_s"] = round(time.time() - clock, 1)
     timings["video_decoder"] = _DECODER_OK.get("used", "cv2")
     per_frame_H, pitch_info = {}, None
@@ -1404,12 +1595,26 @@ def process(inp):
     margin = 2.0
     placed = []
     cal_flags = []
+    rejected = 0
     for i, (tt, pts) in enumerate(raw):
         Hf = per_frame_H.get(i, (None, None))[0]
+        proj = None
+        if Hf is not None:
+            # Calage invraisemblable (camera qui ne regarde pas le terrain, ou la
+            # plupart des personnes hors du terrain) : l'image est traitee comme
+            # non calee, et personne n'est ecarte.
+            proj = [_to_pitch_or_none(Hf, u, v, worker.size) for _, u, v, *_ in pts]
+            # personnes en jeu seulement : ni ballon, ni pistes immobiles ou hors pelouse
+            persons = [xy for xy, p in zip(proj, pts) if not p[3] and p[0] not in static]
+            center = _to_pitch_or_none(Hf, 0.5, 0.6, worker.size)
+            if CALIB_VIEW_CHECK and not calibcheck.calibration_plausible(center, persons, L, W):
+                per_frame_H[i] = (None, None)
+                Hf, proj = None, None
+                rejected += 1
         keep = []
-        for tid, u, v, ball, col, *rest in pts:
+        for k, (tid, u, v, ball, col, *rest) in enumerate(pts):
             if Hf is not None:
-                xy = pitch_track.image_to_pitch(Hf, u, v, *worker.size)
+                xy = proj[k]
                 if xy is None:
                     continue
                 x, y = xy
@@ -1420,11 +1625,20 @@ def process(inp):
             keep.append((tid, x, y, ball, col) + tuple(rest[:1]))
         placed.append((tt, keep))
         cal_flags.append(Hf is not None or H is not None)
+    timings["calib_rejected_frames"] = rejected
+    if pitch_info:
+        n_cal = sum(1 for Hx, _ in per_frame_H.values() if Hx is not None)
+        pitch_info.update(frames_calibrated=n_cal, frames_rejected=rejected,
+                          frames_calibrated_pct=round(100.0 * n_cal / max(1, len(raw)), 1))
 
     if TRACKER == "v2":
         # personnes immobiles (bancs, public) retirees avant le recollage
         placed = [(t, [p for p in pts if p[0] not in static]) for t, pts in placed]
-        placed, stitch = stitch_tracks(placed, cal_flags)
+        split_team = {}
+        if TEAM_FROM_SPLIT and split_votes:
+            split_team = {tid: tm for tid, tm in ((tid, teamsplit.vote_team(v)) for tid, v in split_votes.items())
+                          if tm is not None}
+        placed, stitch = stitch_tracks(placed, cal_flags, team_of=split_team or None)
         timings["tracks_before_stitch"] = stitch["before"]
         timings["tracks_after_stitch"] = stitch["after"]
         merged = {}
@@ -1439,6 +1653,17 @@ def process(inp):
                 coach = None
         timings["teams_from"] = "coach_colors" if coach else "auto"
         track_team, color_team, team_rgb = coach or teams_by_window(placed)
+        if TEAM_FROM_SPLIT and split_votes:
+            try:
+                merged_votes = {}
+                for tid, v in split_votes.items():
+                    w = merged_votes.setdefault(stitch["map"].get(tid, tid), [0, 0, 0, 0])
+                    for j in range(4):
+                        w[j] += v[j]
+                track_team, info = apply_split_teams(track_team, merged_votes)
+                timings.update(info)
+            except Exception as e:     # jamais bloquant
+                timings["teams_split_error"] = scrub(e, 200)
     else:
         placed = assign_ids(placed)
         track_team, color_team, team_rgb = teams_whole_match(placed)
@@ -1954,7 +2179,12 @@ def summarize(result):
 
 
 _FAILED_STATUS = {"label_batch": "label_batch_failed", "pitch_probe": "probe_failed", "export_clips": "export_failed",
-                  "actor_crops": "actor_crops_failed", "prepare": "proxy_failed"}
+                  "actor_crops": "actor_crops_failed", "annotation_batch": "annotation_batch_failed",
+                  "prepare": "proxy_failed"}
+
+
+def _annotation_batch(inp):
+    return annotation.annotation_batch(inp, ANNOTATION_MODEL or MODEL, download, YOLO_IMGSZ, play_windows, video_end, scrub)
 
 
 def handler(job):
@@ -1988,8 +2218,13 @@ def handler(job):
                 return {"status": "actor_crops_ready", "result": actors.actor_crops(inp, MODEL, shirt_color, download, YOLO_IMGSZ)}
             except Exception as e:
                 return {"status": "actor_crops_failed", "error": scrub(e, 900)}
+        if inp.get("task") == "annotation_batch":
+            try:
+                return {"status": "annotation_batch_ready", "result": _annotation_batch(inp)}
+            except Exception as e:
+                return {"status": "annotation_batch_failed", "error": scrub(e, 900)}
         if inp.get("task"):
-            return {"status": "failed", "error": "direct test supports the default analysis, prepare, export_clips and actor_crops only"}
+            return {"status": "failed", "error": "direct test supports the default analysis, prepare, export_clips, actor_crops and annotation_batch only"}
         try:
             return {"status": "completed", "summary": summarize(process(inp))}
         except Exception as e:
@@ -2000,6 +2235,13 @@ def handler(job):
             cb.update(status="label_batch_ready", result=label_batch(inp))
         except Exception as e:
             cb.update(status="label_batch_failed", error=scrub(e, 900))
+        requests.post(inp["callback_url"], json=cb, timeout=120)
+        return {"status": cb["status"]}
+    if inp.get("task") == "annotation_batch":
+        try:
+            cb.update(status="annotation_batch_ready", result=_annotation_batch(inp))
+        except Exception as e:
+            cb.update(status="annotation_batch_failed", error=scrub(e, 900))
         requests.post(inp["callback_url"], json=cb, timeout=120)
         return {"status": cb["status"]}
     if inp.get("task") == "pitch_probe":

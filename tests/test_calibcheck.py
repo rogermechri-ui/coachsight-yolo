@@ -77,3 +77,31 @@ def test_half_second_step_noise_is_not_flagged():
 def test_real_jump_still_flagged_at_half_second():
     frames = [_frame(0.0, _team()), _frame(0.5, _team(dx=12.0))]
     assert calibcheck.jump_frames(frames) == {1}
+
+
+# --- calage invraisemblable sur une image ---
+
+def test_plausible_when_camera_looks_at_pitch_and_players_inside():
+    persons = [(10 + 8 * k, 30) for k in range(10)]
+    assert calibcheck.calibration_plausible((52, 34), persons, 105, 68)
+
+
+def test_rejected_when_image_centre_is_off_the_pitch():
+    persons = [(10 + 8 * k, 30) for k in range(10)]
+    assert not calibcheck.calibration_plausible((-20.8, -22.0), persons, 105, 68)
+    assert not calibcheck.calibration_plausible(None, persons, 105, 68)
+
+
+def test_rejected_when_most_persons_fall_outside():
+    persons = [(-30, 10)] * 7 + [(50, 30)] * 3
+    assert not calibcheck.calibration_plausible((52, 34), persons, 105, 68)
+
+
+def test_few_persons_do_not_decide():
+    assert calibcheck.calibration_plausible((52, 34), [(-30, 10)] * 3, 105, 68)
+    assert calibcheck.calibration_plausible((52, 34), [], 105, 68)
+
+
+def test_unprojectable_person_counts_as_outside():
+    persons = [None] * 5 + [(50, 30)] * 3
+    assert not calibcheck.calibration_plausible((52, 34), persons, 105, 68)
