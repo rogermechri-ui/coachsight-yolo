@@ -1524,6 +1524,18 @@ HALF_GAP_S = 5 * 60       # coupure entre deux periodes consideree comme une mi-
 SIDE_MIN_CONF = 0.4       # 70 % des images d'accord
 
 
+def frames_only_result(L, W, frames_zip, windows, timings):
+    """Resultat d'une analyse « images seules » : memes cles qu'une analyse
+    complete, suivi vide, pour que le site n'ait aucun cas particulier a gerer."""
+    timings = dict(timings, frames_only=True)
+    return {"simulated": False, "frames_only": True, "pitch": {"length": L, "width": W},
+            "tracks": [], "frames": [], "frames_zip": frames_zip,
+            "frames_dense_zip": {"hot_windows": [], "uploaded": False, "count": 0, "skipped": "frames_only"},
+            "hot_windows": [], "team_colors": None, "play_windows": windows,
+            "ball_sightings": [], "pitch_calibration": None, "tactical": None,
+            "ball_frames": 0, "total_frames": 0, "timings": timings}
+
+
 def process(inp):
     url, start, end = inp["video_url"], float(inp.get("start_s", 0)), float(inp["end_s"])
     fps_out = min(float(inp.get("fps", SAMPLE_FPS)), SAMPLE_FPS)
@@ -1560,6 +1572,16 @@ def process(inp):
     timings["frames_s"] = round(time.time() - clock, 1)
     if inp.get("early_frames_callback") and frames_zip.get("uploaded"):
         notify(inp, status="frames_ready", frames_zip=frames_zip, timings=dict(timings))
+    if inp.get("frames_only"):
+        # Images seules (analyses lancees par un coach) : pas de suivi des
+        # joueurs, pas de calage, pas de passage dense. Le site recoit les
+        # images pour l'IA et un resultat vide pour le suivi.
+        cap.release()
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+        timings["total_s"] = round(time.time() - job_clock, 1)
+        print("ANALYSIS_SUMMARY " + json.dumps({"timings": timings, "frames_only": True}), flush=True)
+        return frames_only_result(L, W, frames_zip, windows, timings)
     camera = pitch_camera(inp)
     camera_info = {"source": "given"} if camera is not None else {"source": "none"}
     if isinstance(camera, str):          # "auto" : position estimee sur la video
